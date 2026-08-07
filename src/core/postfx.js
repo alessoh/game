@@ -3,6 +3,7 @@ import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js'
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js'
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js'
 import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js'
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js'
 import { FXAAShader } from 'three/addons/shaders/FXAAShader.js'
 
 // ---------------------------------------------------------------------------
@@ -211,14 +212,22 @@ export function initPostFX(G) {
   vmPass.clearDepth = true
   composer.addPass(vmPass)
 
-  // Tight, high-threshold bloom: with ACES output living in [0,1], a 0.86
-  // threshold catches only the sun, muzzle flashes, and hot emissives.
-  const bloom = new UnrealBloomPass(size, 0.5, 0.25, 0.86)
+  // Bloom runs in LINEAR HDR (before tone mapping): threshold 1.7 catches
+  // only the ~5x-HDR sun disc, muzzle flashes, and hot emissives — ordinary
+  // sunlit surfaces (sun 3.1 x albedo) stay below it.
+  const bloom = new UnrealBloomPass(size, 0.5, 0.25, 1.7)
   composer.addPass(bloom)
 
   const sunGlare = new ShaderPass(SunGlareShader)
   sunGlare.enabled = false
   composer.addPass(sunGlare)
+
+  // ACES tone mapping + sRGB encoding. In three r185 material-level tone
+  // mapping only auto-applies when rendering straight to the canvas, so a
+  // composer chain MUST do it explicitly or the frame reaches the screen
+  // linear and crushed-dark. Grade runs after this on display-referred [0,1].
+  const output = new OutputPass()
+  composer.addPass(output)
 
   const grade = new ShaderPass(GradeShader)
   composer.addPass(grade)
