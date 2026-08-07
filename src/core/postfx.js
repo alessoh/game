@@ -112,12 +112,12 @@ const GradeShader = {
   uniforms: {
     tDiffuse: { value: null },
     uTime: { value: 0 },
-    uVignette: { value: 0.34 },
-    uGrain: { value: 0.032 },
-    uCA: { value: 0.0022 },
-    uSaturation: { value: 1.12 },
-    uWarmth: { value: 0.035 },
-    uContrast: { value: 1.18 },
+    uVignette: { value: 0.18 },
+    uGrain: { value: 0.018 },
+    uCA: { value: 0.0006 },
+    uSaturation: { value: 1.05 },
+    uWarmth: { value: 0.012 },
+    uContrast: { value: 1.14 },
     uDamage: { value: 0 },     // 0..1 red pulse when player is hurt
     uLowHealth: { value: 0 },  // 0..1 ramps in only at very low health
     uSharpen: { value: 0.22 },
@@ -142,13 +142,29 @@ const GradeShader = {
       return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453);
     }
 
+    // Soft highlight shoulder. Monotonic, C1-continuous at the knee, and it
+    // asymptotes to 1 without ever reaching it, so nothing in the frame can
+    // pin a channel. This replaces a hard clamp(col,0,1) that sat BEFORE the
+    // additive tinting: red was already at the ceiling by the time the warmth
+    // and highlight tints were added, so 13-38% of every frame had a fully
+    // clipped red channel while green and blue never clipped at all. That is
+    // what destroyed the sand's shading detail and turned the mid-sky
+    // magenta — red pinned at max while green and blue fell with elevation.
+    vec3 shoulder(vec3 x, float k) {
+      vec3 e = max(x - k, 0.0);
+      return min(x, vec3(k)) + (1.0 - k) * (1.0 - exp(-e / (1.0 - k)));
+    }
+
     void main() {
       vec2 uv = vUv;
       vec2 c = uv - 0.5;
       float r2 = dot(c, c);
 
-      // --- chromatic aberration: zero across the center, only at frame edges
-      float ca = uCA * smoothstep(0.10, 0.48, r2) * 2.4;
+      // --- chromatic aberration. Was ~8.5px of red-to-cyan separation at the
+      // corner with onset at 45% of frame radius — six times a real lens, and
+      // it read as a rendering bug on every tyre and crate near the edge.
+      // Now ~1.4px at the extreme corner, exactly zero inside 72% radius.
+      float ca = uCA * smoothstep(0.26, 0.52, r2) * 1.5;
       vec3 col;
       col.r = texture2D(tDiffuse, uv + c * ca).r;
       col.g = texture2D(tDiffuse, uv).g;
@@ -178,7 +194,9 @@ const GradeShader = {
       // on top, so the world region had no black point at all: 74% of pixels
       // inside a 76-value band with nothing below it. A toe instead of a lift.
       col = (col - 0.5) * uContrast + 0.5;
-      col = clamp(col, 0.0, 1.0);
+      col = max(col, 0.0);
+      col = shoulder(col, 0.82); // now strictly inside [0,1): the S-curve below
+                                 // is only monotonic on that domain anyway
       col = mix(col, col * col * (3.0 - 2.0 * col), 0.34);
       col = max(col - 0.014, 0.0) * (1.0 / 0.986);
 
@@ -191,10 +209,18 @@ const GradeShader = {
       float cool = smoothstep(0.0, 0.12, hue.b - hue.r);
       float shadowM = 1.0 - smoothstep(0.0, 0.45, luma);
       float highM = smoothstep(0.45, 0.95, luma);
-      col += shadowM * vec3(-0.026, 0.008, 0.018);
-      col += highM * vec3(0.045, 0.018, -0.032) * (1.0 - cool);
-      col.r += uWarmth * luma;
-      col.b -= uWarmth * 0.7 * luma * (1.0 - cool);
+      // Every tint is a HUE ROTATION AT CONSTANT LUMA, not an additive push.
+      // Additive warmth on top of an already-hot red channel is what pinned it
+      // at 255; renormalising to the pre-tint luma means a warm push has to
+      // take brightness out of green and blue rather than add it to red, so a
+      // tint can change colour but can never manufacture headroom pressure.
+      // Shadow tone strengthened toward real cool so there is an actual
+      // warm/cool axis in the frame instead of warm-and-slightly-less-warm.
+      vec3 tint = shadowM * vec3(-0.030, 0.004, 0.030)
+                + highM * vec3(0.018, 0.004, -0.014) * (1.0 - cool)
+                + vec3(uWarmth, 0.0, -uWarmth * 0.7 * (1.0 - cool)) * luma;
+      vec3 toned = max(col + tint, 0.0);
+      col = toned * (luma / max(dot(toned, LW), 1e-4));
 
       // --- saturation with skin/sand protection: warm midtones (r>g>b) get
       //     much less of the boost so faces and dust never look radioactive
@@ -204,24 +230,41 @@ const GradeShader = {
                      * smoothstep(0.02, 0.30, nrm.g - nrm.b);
       float satAmt = mix(uSaturation, 1.0 + (uSaturation - 1.0) * 0.35, warmMask);
       col = mix(vec3(luma), col, satAmt);
+      col = shoulder(max(col, 0.0), 0.93); // catch anything toning pushed over
 
-      // --- asymmetric vignette: soft, slightly heavier toward the bottom
-      vec2 vc = vec2(c.x, c.y * 1.16 + 0.025);
+      // --- asymmetric vignette: soft, genuinely heavier toward the BOTTOM.
+      // The old +0.025 pushed the vignette centre DOWN in uv space, so the TOP
+      // corners took 26% and the bottom 22% — backwards, and it was visibly
+      // darkening the open sky at frame corners relative to the same elevation
+      // mid-frame, which flattened the sky's own gradient into a painted dome.
+      // Now ~9% bottom / ~6% top, and nothing measurable inside 60% radius.
+      vec2 vc = vec2(c.x, c.y * 1.10 - 0.030);
       float vr = dot(vc, vc);
-      col *= 1.0 - uVignette * smoothstep(0.16, 0.82, vr);
+      col *= 1.0 - uVignette * smoothstep(0.26, 0.92, vr);
 
       // --- damage feedback: red edge pulse + desaturation when nearly dead
       float dl = dot(col, LW);
       col = mix(col, vec3(dl) * vec3(1.03, 0.95, 0.90), uLowHealth * 0.45);
       col = mix(col, vec3(0.45, 0.02, 0.02), uDamage * smoothstep(0.05, 0.5, r2));
 
-      // --- animated fine grain, weighted into shadows
-      float g = hash(floor(vUv * uResolution)
-                     + vec2(fract(uTime * 0.973) * 271.0, fract(uTime * 0.531) * 173.0))
-                - 0.5;
-      // floor raised from 0.35: highlights need enough noise left in them to
-      // break the sky's 8-bit ramp, and the sky is ~40% of the frame.
-      col += g * uGrain * (0.55 + 0.45 * (1.0 - dl));
+      // --- animated fine grain, weighted into the lower midtones.
+      // Two changes. The cell grid is a FIXED screen scale, not one cell per
+      // drawing-buffer pixel: at DPR 1 that was a 1px hard-edged cell (the
+      // signature of sensor noise, not film) and at DPR 2 it was sub-display-
+      // pixel and would crawl under motion. 800x450 cells are ~2 device px at
+      // any pixel ratio, and two octaves give the clumping real grain has.
+      // Second, the luma weighting is inverted: grain now falls away above
+      // luma 0.85, because open sky is the cleanest region in any real
+      // photograph and it is ~40% of these compositions. The sky shader
+      // dithers its own gradient at the source, so nothing needs grain to
+      // hide banding up there.
+      vec2 gc = floor(vUv * vec2(800.0, 450.0));
+      float g = (hash(gc + vec2(fract(uTime * 0.973) * 271.0,
+                                fract(uTime * 0.531) * 173.0)) * 0.65
+               + hash(floor(vUv * vec2(400.0, 225.0))
+                      + vec2(fract(uTime * 0.611) * 131.0,
+                             fract(uTime * 0.409) * 97.0)) * 0.35) - 0.5;
+      col += g * uGrain * (0.25 + 0.75 * (1.0 - smoothstep(0.35, 0.85, dl)));
 
       gl_FragColor = vec4(col, 1.0);
     }`,
@@ -247,23 +290,31 @@ export function initPostFX(G) {
   // grounded: building bases met the sand at a clean undarkened line, props
   // sat on the ground with no contact bed and read as decals, and window
   // reveals were flat rectangles instead of occluded recesses.
-  // Half resolution + Poisson denoise keeps it affordable.
-  const AO_SCALE = 0.5
+  // None of that was actually happening in the shipped frames: at 0.7m radius,
+  // half resolution and a 6-tap denoise radius, the AO was a couple of percent
+  // and then smeared flat — sand 2cm from a wall base measured identical to
+  // sand 3m out. 0.7 scale resolves a contact line at 1600x900 (half res
+  // cannot), the radius is now large enough to bite against these object
+  // scales, and the denoise is tight enough that contact-scale occlusion
+  // survives it. This only works because the environment fill came down: AO
+  // multiplies the composite, and at 1.0 environmentIntensity there was
+  // nothing to darken.
+  const AO_SCALE = 0.7
   const gtao = new GTAOPass(scene, camera,
     Math.max(2, Math.round(size.x * AO_SCALE)),
     Math.max(2, Math.round(size.y * AO_SCALE)))
   gtao.output = GTAOPass.OUTPUT.Default
   gtao.blendIntensity = 1.0
   gtao.updateGtaoMaterial({
-    radius: 0.7,            // metres: contact-scale, not room-scale
+    radius: 1.6,            // metres: reaches wall-to-ground and prop bases
     distanceExponent: 1.0,
     thickness: 0.5,
     distanceFallOff: 1.0,
-    scale: 1.1,
+    scale: 1.5,
     samples: 8,
     screenSpaceRadius: false,
   })
-  gtao.updatePdMaterial({ lumaPhi: 5, depthPhi: 2, normalPhi: 3, radius: 6, samples: 8 })
+  gtao.updatePdMaterial({ lumaPhi: 5, depthPhi: 2, normalPhi: 3, radius: 3, samples: 8 })
   composer.addPass(gtao)
 
   // Weapon overlay: render on top of world, fresh depth, keep color.
@@ -276,14 +327,16 @@ export function initPostFX(G) {
   sunGlare.enabled = false
   composer.addPass(sunGlare)
 
-  // Bloom runs in LINEAR HDR (before tone mapping). Threshold dropped from 1.7
-  // to 0.80 and radius widened from 0.25 to 0.70: at 1.7 literally nothing
-  // bloomed except the sun disc and one point light, which rendered as a
-  // hard-edged blob reading like a texture stain. What was missing was veiling
-  // glare on the hot sky, so the sky-to-ground boundary read as a scissor cut.
-  // Sunlit sand and plaster still sit below threshold, so this costs no
-  // contrast on the surfaces the key light is doing work on.
-  const bloom = new UnrealBloomPass(size, 0.34, 0.70, 0.80)
+  // Bloom runs in LINEAR HDR (before tone mapping). At threshold 0.80 the
+  // sky's whole haze band cleared it, so the entire horizon bloomed all the
+  // way around the compass — a structureless white veil with no bright core
+  // inside it, thickening an already-milky horizon and gluing the skyline
+  // shut. 1.10 sits above the haze and below the sun disc and true speculars,
+  // so only real light sources bloom; strength goes up and radius comes down
+  // to give what does bloom an actual core. The sky-to-ground seam is now the
+  // fog's job (it is brighter and reaches full density), which is where that
+  // job belonged.
+  const bloom = new UnrealBloomPass(size, 0.50, 0.50, 1.10)
   composer.addPass(bloom)
 
   // ACES tone mapping + sRGB encoding. In three r185 material-level tone
@@ -339,22 +392,24 @@ export function initPostFX(G) {
       const veryLow = Math.max(0, Math.min(1, (0.35 - healthFrac) / 0.35))
       grade.uniforms.uLowHealth.value = veryLow * veryLow
 
-      // Sun glare: only when the camera is looking near-directly INTO the sun,
-      // and dead before the sun leaves the frame. The old gate opened at
-      // facing > 0.25 (75 degrees off-axis) at four times this strength, which
-      // is how a lens artifact ended up washing out whole frames.
+      // Sun glare: only when the camera is looking INTO the sun, and dead
+      // before the sun leaves the frame. Gate reopened from 0.55 to 0.35 and
+      // strength raised now that the sun sits at 19.5 degrees: at 29 degrees
+      // the disc was above the top of a 75-degree frame in every normal view,
+      // so the one pass that actually sells a lens never fired at all — the
+      // effects that should have been invisible were the only ones running.
       let intensity = 0
       if (G.sky && G.sky.sunDir) {
         _sun.copy(G.sky.sunDir).normalize()
         camera.getWorldDirection(_fwd) // also refreshes matrixWorldInverse
         const facing = _fwd.dot(_sun)
-        if (facing > 0.55 && _sun.y > 0.005) {
+        if (facing > 0.35 && _sun.y > 0.005) {
           _sun.multiplyScalar(400).add(camera.position).project(camera)
           // fade out as the sun approaches the frame edge, gone by |ndc| = 1
           const edgeX = 1 - Math.min(1, Math.max(0, (Math.abs(_sun.x) - 0.70) / 0.30))
           const edgeY = 1 - Math.min(1, Math.max(0, (Math.abs(_sun.y) - 0.70) / 0.30))
-          const face = THREE.MathUtils.smoothstep(facing, 0.60, 0.92)
-          intensity = 0.12 * face * edgeX * edgeY
+          const face = THREE.MathUtils.smoothstep(facing, 0.40, 0.88)
+          intensity = 0.20 * face * edgeX * edgeY
           if (intensity > 0.002) {
             sunGlare.uniforms.uSunPos.value.set(_sun.x * 0.5 + 0.5, _sun.y * 0.5 + 0.5)
           }

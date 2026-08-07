@@ -84,18 +84,23 @@ export function initEnemies(G) {
   }
 
   // ------------------------------------------------------------- geometry
-  // Camo variants. Trousers/sleeves stay in the tan-to-olive band, but the
-  // carrier, pouches and helmet go hard dark — the environment measures around
-  // #e8c896, so gear at #7c6e50 sat inside the ground's own value range and the
-  // soldiers vanished. Dark kit against bright sand is how a figure reads at
-  // 30m+; matched camo is how it disappears.
+  // Camo variants. The whole figure sits in a mid-to-dark band well under the
+  // sand (which measures around #e8c896), so a soldier still reads as a dark
+  // shape against bright ground at 30m+ — but the band is COMPRESSED. The old
+  // split (near-black gear on #8d7d59 cloth) blew the trousers to white under
+  // the low key while every piece of kit collapsed into one black bar, so a
+  // soldier read as a horizontal slab on two glowing stilts. Gear comes up,
+  // cloth comes down, and pouches get their own lighter step so the kit still
+  // separates into forms inside the dark mass.
   const VARIANTS = [
-    { cloth: '#8d7d59', gear: '#3a3428', dark: '#2a2620', helmet: '#413a2c' },
-    { cloth: '#6e7852', gear: '#333a28', dark: '#242820', helmet: '#39402e' },
-    { cloth: '#7d746a', gear: '#3a352e', dark: '#282420', helmet: '#403a33' },
+    { cloth: '#7a6c4e', gear: '#55503f', pouch: '#6b6350', dark: '#332f27', helmet: '#5a5344' },
+    { cloth: '#6b7150', gear: '#4d5340', pouch: '#616a4e', dark: '#2f3328', helmet: '#525a44' },
+    { cloth: '#756c5e', gear: '#565047', pouch: '#6b6459', dark: '#34302b', helmet: '#585149' },
   ]
-  const WRAP = '#3a3733', WRAP2 = '#45403a', GLOVE = '#3d3831', BOOT = '#3b332a'
-  const RIFLE_D = '#26272b', RIFLE_M = '#3a3d42', LENS = '#20343a'
+  const WRAP = '#403c36', WRAP2 = '#4a453e', GLOVE = '#413c34', BOOT = '#39322a'
+  const SHADE = '#2b2822'   // recessed detail: brow band under the helmet, boot welt
+  const RIFLE_D = '#34363b', RIFLE_M = '#5e6068', RIFLE_L = '#73767e', LENS = '#2c4a52'
+  const RIFLE_X = 0.105     // rifle rides outboard of the body centreline
 
   const box = (w, h, d) => new THREE.BoxGeometry(w, h, d)
   const cyl = (r, h, seg = 10) => new THREE.CylinderGeometry(r, r, h, seg)
@@ -146,13 +151,27 @@ export function initEnemies(G) {
     return out
   }
 
-  // Capsule between two points (for limbs). Init-time only.
-  function limb(a, b, r, c) {
+  // Capsule between two points (for limbs), optionally TAPERED (radius r at a,
+  // r2 at b). Constant-radius capsules gave every soldier two identical pipes
+  // with a hard step at the knee and no gluteal/calf mass — the main reason the
+  // figures read as action figures rather than people carrying 20kg of kit.
+  // Init-time only.
+  function limb(a, b, r, c, r2 = r) {
     const av = new THREE.Vector3(a[0], a[1], a[2])
     const bv = new THREE.Vector3(b[0], b[1], b[2])
     const d = bv.clone().sub(av)
     const len = d.length()
-    const g = new THREE.CapsuleGeometry(r, Math.max(0.02, len - r), 3, 8)
+    let g
+    if (Math.abs(r2 - r) < 1e-4) {
+      g = new THREE.CapsuleGeometry(r, Math.max(0.02, len - r), 3, 8)
+    } else {
+      const L = Math.max(0.02, len - (r + r2) * 0.5)
+      const body = new THREE.CylinderGeometry(r2, r, L, 10, 1)
+      const capA = new THREE.SphereGeometry(r, 10, 6); capA.translate(0, -L / 2, 0)
+      const capB = new THREE.SphereGeometry(r2, 10, 6); capB.translate(0, L / 2, 0)
+      g = mergeGeometries([body, capA, capB])
+      body.dispose(); capA.dispose(); capB.dispose()
+    }
     const q = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 1, 0), d.normalize())
     const e = new THREE.Euler().setFromQuaternion(q)
     return { g, p: [(av.x + bv.x) / 2, (av.y + bv.y) / 2, (av.z + bv.z) / 2], r: [e.x, e.y, e.z], c }
@@ -164,88 +183,137 @@ export function initEnemies(G) {
   function buildVariant(V) {
     const S = {}
     S.pelvis = bake([
-      { g: box(0.35, 0.2, 0.21), p: [0, -0.02, 0], c: V.cloth },                 // hips
-      { g: box(0.375, 0.055, 0.235), p: [0, 0.075, 0], c: V.dark },              // belt
-      { g: box(0.16, 0.09, 0.08), p: [0, 0.01, -0.145], c: V.gear },             // butt pack
-      { g: box(0.07, 0.085, 0.05), p: [-0.1, 0.005, 0.115], c: V.gear },         // belt pouches
-      { g: box(0.07, 0.085, 0.05), p: [0.1, 0.005, 0.115], c: V.gear },
+      { g: box(0.355, 0.19, 0.225), p: [0, -0.015, 0], c: V.cloth },             // hips
+      // Rounded seat/glute mass. A hard box stepped straight into two vertical
+      // pipes and read as a rectangular diaper slab; the ellipsoid gives the
+      // hip-to-thigh transition a curve instead of a 90-degree corner.
+      { g: new THREE.SphereGeometry(0.5, 12, 8), p: [0, -0.07, -0.012], s: [0.36, 0.21, 0.27], c: V.cloth },
+      { g: box(0.372, 0.062, 0.24), p: [0, 0.075, 0], c: V.dark },               // belt
+      { g: box(0.185, 0.105, 0.085), p: [0, 0.02, -0.152], c: V.pouch },         // butt pack
+      { g: box(0.08, 0.098, 0.055), p: [-0.112, 0, 0.118], c: V.pouch },         // belt pouches
+      { g: box(0.08, 0.098, 0.055), p: [0.112, 0, 0.118], c: V.pouch },
+      { g: cyl(0.042, 0.115, 10), p: [0.152, -0.015, -0.05], c: V.dark },        // canteen
     ])
     const torsoParts = () => [
-      { g: box(0.3, 0.16, 0.2), p: [0, 0.06, 0], c: V.cloth },                   // lower torso
-      { g: box(0.36, 0.3, 0.22), p: [0, 0.26, 0], c: V.cloth },                  // chest
-      // Carrier must be WIDER than the chest (0.36) — side plates and cummerbund
-      // sit outside the ribcage. At 0.3 it was tucked inside the torso, added
-      // zero width, and left the whole upper body reading as a bowling pin.
-      { g: box(0.42, 0.28, 0.3), p: [0, 0.24, 0], c: V.gear },                   // plate carrier
-      { g: box(0.075, 0.11, 0.05), p: [-0.095, 0.16, 0.175], c: V.dark },        // mag pouches
-      { g: box(0.075, 0.11, 0.05), p: [0, 0.16, 0.175], c: V.dark },
-      { g: box(0.075, 0.11, 0.05), p: [0.095, 0.16, 0.175], c: V.dark },
-      { g: box(0.13, 0.07, 0.045), p: [0, 0.31, 0.17], c: V.dark },              // admin pouch
-      { g: box(0.06, 0.12, 0.05), p: [-0.12, 0.3, -0.165], c: V.dark },          // radio
-      { g: box(0.13, 0.085, 0.26), p: [-0.115, 0.4, 0], c: V.gear },             // pauldron ridges
-      { g: box(0.13, 0.085, 0.26), p: [0.115, 0.4, 0], c: V.gear },
-      { g: cyl(0.05, 0.07, 8), p: [0, 0.455, 0.01], c: WRAP },                   // neck
+      { g: box(0.315, 0.17, 0.215), p: [0, 0.06, 0], c: V.cloth },               // lower torso
+      { g: box(0.385, 0.3, 0.24), p: [0, 0.26, 0], c: V.cloth },                 // chest
+      // Carrier must be WIDER and DEEPER than the chest — side plates and
+      // cummerbund sit outside the ribcage, and the plates give the torso real
+      // thickness so it occludes instead of reading as a flat panel.
+      { g: box(0.44, 0.3, 0.325), p: [0, 0.255, 0], c: V.gear },                 // plate carrier
+      { g: box(0.4, 0.085, 0.3), p: [0, 0.105, 0], c: V.dark },                  // cummerbund
+      { g: box(0.09, 0.125, 0.06), p: [-0.108, 0.17, 0.178], c: V.pouch },       // mag pouches
+      { g: box(0.09, 0.125, 0.06), p: [0, 0.17, 0.178], c: V.pouch },
+      { g: box(0.09, 0.125, 0.06), p: [0.108, 0.17, 0.178], c: V.pouch },
+      { g: box(0.15, 0.075, 0.05), p: [0, 0.325, 0.172], c: V.pouch },           // admin pouch
+      { g: box(0.075, 0.14, 0.055), p: [-0.13, 0.3, -0.168], c: V.pouch },       // radio
+      { g: cyl(0.008, 0.17, 6), p: [-0.146, 0.44, -0.158], r: [0.1, 0, 0.1], c: V.dark }, // antenna
+      { g: box(0.155, 0.1, 0.285), p: [-0.165, 0.4, 0], c: V.gear },             // pauldron ridges
+      { g: box(0.155, 0.1, 0.285), p: [0.165, 0.4, 0], c: V.gear },
+      // Sling across the chest. A diagonal line over the carrier is one of the
+      // cheapest and strongest "this figure is carrying a weapon" cues there is,
+      // and it breaks the carrier's flat front into two shapes.
+      { g: box(0.042, 0.42, 0.03), p: [0.03, 0.25, 0.168], r: [0, 0, 0.55], c: V.dark },
+      { g: cyl(0.062, 0.14, 10), p: [0, 0.45, 0.008], c: WRAP },                 // neck
+      { g: box(0.285, 0.055, 0.235), p: [0, 0.4, 0.005], c: V.dark },            // collar
     ]
     S.torso = bake(torsoParts())
     S.torsoPack = bake([
       ...torsoParts(),
-      { g: box(0.28, 0.32, 0.15), p: [0, 0.2, -0.26], c: V.gear },               // backpack
-      { g: cyl(0.05, 0.24, 8), p: [0, 0.39, -0.26], r: [0, 0, Math.PI / 2], c: V.dark }, // bedroll
+      { g: box(0.3, 0.34, 0.17), p: [0, 0.21, -0.235], c: V.gear },              // backpack
+      { g: cyl(0.055, 0.26, 8), p: [0, 0.4, -0.245], r: [0, 0, Math.PI / 2], c: V.dark }, // bedroll
     ])
     S.head = bake([
-      // balaclava/shemagh-wrapped head — no uncanny primitive face
-      { g: new THREE.SphereGeometry(0.102, 12, 10), p: [0, 0.065, 0.005], s: [0.92, 1.06, 0.98], c: WRAP },
-      { g: box(0.17, 0.095, 0.165), p: [0, -0.005, 0.012], c: WRAP2 },           // shemagh wrap
-      { g: box(0.135, 0.11, 0.055), p: [0, -0.025, -0.075], c: WRAP2 },          // drape behind
+      // balaclava/shemagh-wrapped head — no uncanny primitive face, but the face
+      // plane gets its own darker mass so there is a brow/eye value break under
+      // the helmet lip instead of one undifferentiated lump.
+      { g: new THREE.SphereGeometry(0.105, 12, 10), p: [0, 0.072, 0.005], s: [0.94, 1.05, 1], c: WRAP },
+      { g: box(0.178, 0.1, 0.175), p: [0, 0.012, 0.012], c: WRAP2 },             // shemagh wrap
+      { g: box(0.145, 0.115, 0.06), p: [0, 0, -0.082], c: WRAP2 },               // drape behind
+      { g: new THREE.SphereGeometry(0.075, 12, 8), p: [0, 0.058, 0.042], s: [1.15, 0.55, 1], c: SHADE }, // brow/eye band
     ])
     S.helmet = bake([
       // ops-core-ish dome with side rails, NVG mount, goggles pushed up
-      { g: new THREE.SphereGeometry(0.125, 14, 10, 0, Math.PI * 2, 0, Math.PI * 0.58), p: [0, 0.08, 0], s: [1, 0.92, 1.1], c: V.helmet },
-      { g: box(0.02, 0.03, 0.1), p: [-0.118, 0.075, 0.005], c: V.dark },         // rails
-      { g: box(0.02, 0.03, 0.1), p: [0.118, 0.075, 0.005], c: V.dark },
-      { g: box(0.034, 0.05, 0.022), p: [0, 0.1, 0.12], c: RIFLE_D },             // NVG mount
-      { g: box(0.15, 0.05, 0.04), p: [0, 0.115, 0.098], r: [0.35, 0, 0], c: LENS }, // goggles
-      { g: box(0.022, 0.032, 0.13), p: [-0.112, 0.105, 0.02], c: V.dark },       // goggle straps
-      { g: box(0.022, 0.032, 0.13), p: [0.112, 0.105, 0.02], c: V.dark },
+      { g: new THREE.SphereGeometry(0.133, 14, 10, 0, Math.PI * 2, 0, Math.PI * 0.58), p: [0, 0.078, 0], s: [1, 0.95, 1.1], c: V.helmet },
+      { g: box(0.022, 0.032, 0.105), p: [-0.126, 0.072, 0.005], c: V.dark },     // rails
+      { g: box(0.022, 0.032, 0.105), p: [0.126, 0.072, 0.005], c: V.dark },
+      { g: box(0.038, 0.055, 0.024), p: [0, 0.105, 0.128], c: RIFLE_D },         // NVG mount
+      // goggles: narrower, with a lighter lens face and a frame above it so they
+      // read as an object sitting on the shell, not a letterbox slot cut into it
+      { g: box(0.112, 0.045, 0.04), p: [0, 0.122, 0.104], r: [0.35, 0, 0], c: LENS },
+      { g: box(0.118, 0.026, 0.046), p: [0, 0.145, 0.098], r: [0.35, 0, 0], c: V.dark },
+      { g: box(0.028, 0.03, 0.14), p: [-0.12, 0.112, 0.015], c: V.dark },        // goggle straps
+      { g: box(0.028, 0.03, 0.14), p: [0.12, 0.112, 0.015], c: V.dark },
+      // Chinstrap + nape retention: the cheapest single change that makes a
+      // helmet read as WORN instead of balanced on top of the head.
+      { g: box(0.016, 0.15, 0.022), p: [-0.1, 0.012, 0.042], r: [-0.45, 0, 0.36], c: V.dark },
+      { g: box(0.016, 0.15, 0.022), p: [0.1, 0.012, 0.042], r: [-0.45, 0, -0.36], c: V.dark },
+      { g: box(0.14, 0.032, 0.055), p: [0, -0.05, 0.05], r: [0.3, 0, 0], c: V.dark }, // chin cup
+      { g: box(0.21, 0.032, 0.05), p: [0, 0.005, -0.078], c: V.dark },           // nape band
+      { g: box(0.135, 0.032, 0.05), p: [0, 0.045, -0.1], c: V.dark },            // occipital pad
+    ])
+    // Silhouette variant: boonie hat instead of a helmet. Structural variation,
+    // not another few units of tint — a squad where every outline is congruent
+    // reads as one asset stamped eight times.
+    S.hat = bake([
+      { g: cyl(0.113, 0.1, 12), p: [0, 0.062, 0], c: V.cloth },                  // crown
+      { g: new THREE.SphereGeometry(0.113, 12, 6, 0, Math.PI * 2, 0, Math.PI * 0.5), p: [0, 0.11, 0], s: [1, 0.55, 1], c: V.cloth },
+      { g: cyl(0.155, 0.016, 16), p: [0, 0.022, 0.008], r: [-0.08, 0, 0], c: V.cloth }, // brim
+      { g: cyl(0.117, 0.03, 12), p: [0, 0.038, 0], c: V.dark },                  // hat band
     ])
     // Both arms posed two-handed on the rifle + the rifle itself, as one
     // rigid assembly pivoted at the shoulders (hands never leave the gun).
     S.arms = bake([
-      limb([0.205, 0.02, 0], [0.205, -0.16, 0.1], 0.058, V.cloth),               // R upper arm
-      limb([0.205, -0.16, 0.1], [0.045, -0.115, 0.235], 0.048, V.cloth),         // R forearm
-      { g: box(0.055, 0.065, 0.06), p: [0.035, -0.115, 0.26], c: GLOVE },        // R hand (grip)
-      limb([-0.205, 0.02, 0], [-0.19, -0.15, 0.155], 0.058, V.cloth),            // L upper arm
-      limb([-0.19, -0.15, 0.155], [-0.005, -0.08, 0.45], 0.048, V.cloth),        // L forearm
-      { g: box(0.055, 0.06, 0.065), p: [0, -0.078, 0.475], c: GLOVE },           // L hand (handguard)
-      { g: box(0.115, 0.095, 0.13), p: [-0.205, 0.02, 0], c: V.gear },           // shoulder caps
-      { g: box(0.115, 0.095, 0.13), p: [0.205, 0.02, 0], c: V.gear },
-      // rifle
-      { g: box(0.038, 0.075, 0.17), p: [0.03, -0.085, 0.055], c: RIFLE_M },      // stock
-      { g: box(0.046, 0.075, 0.3), p: [0.03, -0.075, 0.26], c: RIFLE_D },        // receiver
-      { g: box(0.03, 0.05, 0.09), p: [0.03, -0.012, 0.245], c: RIFLE_D },        // optic
-      { g: box(0.034, 0.13, 0.065), p: [0.03, -0.165, 0.225], r: [0.14, 0, 0], c: RIFLE_M }, // mag
-      { g: box(0.028, 0.085, 0.05), p: [0.03, -0.14, 0.315], r: [-0.2, 0, 0], c: RIFLE_M },  // grip
-      { g: box(0.045, 0.055, 0.22), p: [0.03, -0.068, 0.5], c: RIFLE_M },        // handguard
-      { g: cyl(0.012, 0.15, 8), p: [0.03, -0.064, 0.665], r: [Math.PI / 2, 0, 0], c: RIFLE_D }, // barrel
-      { g: box(0.024, 0.03, 0.055), p: [0.03, -0.064, 0.73], c: RIFLE_D },       // muzzle device
+      limb([0.205, 0.03, -0.005], [0.198, -0.175, 0.105], 0.073, V.cloth, 0.06), // R upper arm
+      limb([0.198, -0.175, 0.105], [0.128, -0.14, 0.252], 0.058, V.cloth, 0.046), // R forearm
+      { g: box(0.056, 0.056, 0.05), p: [0.124, -0.138, 0.262], r: [-0.2, 0, 0], c: V.dark }, // R cuff
+      // Hand ON the grip, not buried in the receiver: the old R hand sat 5.5cm
+      // behind and 2.5cm above the pistol grip, fully inside the receiver box,
+      // so nobody in the squad was actually holding their weapon.
+      { g: box(0.052, 0.085, 0.062), p: [RIFLE_X + 0.014, -0.132, 0.303], r: [-0.2, 0, 0], c: GLOVE },
+      limb([-0.205, 0.03, -0.005], [-0.2, -0.16, 0.16], 0.073, V.cloth, 0.06),   // L upper arm
+      limb([-0.2, -0.16, 0.16], [0.062, -0.102, 0.442], 0.058, V.cloth, 0.046),  // L forearm
+      { g: box(0.056, 0.054, 0.05), p: [0.055, -0.104, 0.432], c: V.dark },      // L cuff
+      { g: box(0.058, 0.072, 0.078), p: [RIFLE_X - 0.006, -0.1, 0.472], c: GLOVE }, // L hand clamps the handguard
+      { g: box(0.138, 0.11, 0.19), p: [-0.205, 0.02, 0], c: V.gear },            // shoulder caps
+      { g: box(0.138, 0.11, 0.19), p: [0.205, 0.02, 0], c: V.gear },
+      // Rifle: two value steps lighter than the carrier (it used to be darker
+      // than the gear and vanished into it), thicker barrel so the front of the
+      // weapon is not sub-pixel at 30m, and mounted outboard so the stock and
+      // barrel break the body outline.
+      { g: box(0.042, 0.082, 0.185), p: [RIFLE_X, -0.09, 0.05], c: RIFLE_M },    // stock
+      { g: box(0.05, 0.082, 0.3), p: [RIFLE_X, -0.078, 0.26], c: RIFLE_D },      // receiver
+      { g: box(0.036, 0.055, 0.1), p: [RIFLE_X, -0.01, 0.245], c: RIFLE_D },     // optic
+      { g: box(0.038, 0.14, 0.07), p: [RIFLE_X, -0.168, 0.222], r: [0.14, 0, 0], c: RIFLE_D }, // mag
+      { g: box(0.03, 0.09, 0.052), p: [RIFLE_X, -0.142, 0.312], r: [-0.2, 0, 0], c: RIFLE_D }, // grip
+      { g: box(0.05, 0.058, 0.23), p: [RIFLE_X, -0.07, 0.5], c: RIFLE_L },       // handguard
+      { g: cyl(0.016, 0.16, 8), p: [RIFLE_X, -0.066, 0.68], r: [Math.PI / 2, 0, 0], c: RIFLE_M }, // barrel
+      { g: box(0.03, 0.036, 0.08), p: [RIFLE_X, -0.066, 0.775], c: RIFLE_M },    // muzzle device
     ])
-    // Thighs slim to 0.075 and the hips move out to ±0.12 (see makeSoldier), so
-    // there is a real ~9cm gap between the legs. At r=0.088 on ±0.105 hips the
-    // inner gap was 1.7cm and the legs merged into one tapered column.
+    // Tapered thighs on ±0.105 hips (see makeSoldier): wide at the hip where a
+    // real thigh is thickest, narrowing into the knee, so the legs touch at the
+    // crotch and open into a clear ~10cm gap at the knees. Constant-radius pipes
+    // did the opposite and gave a hard 15cm->12cm step at the knee.
     const thigh = () => [
-      limb([0, -0.02, 0], [0, -0.44, 0], 0.075, V.cloth),
-      { g: box(0.1, 0.09, 0.05), p: [0, -0.395, 0.062], c: V.gear },             // knee pad
+      limb([0, -0.01, 0], [0, -0.43, 0.008], 0.099, V.cloth, 0.073),
+      { g: box(0.115, 0.1, 0.055), p: [0, -0.39, 0.068], c: V.gear },            // knee pad
     ]
     S.upperLeg = bake(thigh())
     S.upperLegH = bake([
       ...thigh(),
-      { g: box(0.055, 0.17, 0.095), p: [0.118, -0.16, 0.02], c: V.dark },        // drop holster
-      { g: box(0.19, 0.03, 0.2), p: [0, -0.22, 0], c: V.dark },                  // thigh strap
+      // Holster inner face sits INSIDE the thigh surface (was 1.5cm clear of it,
+      // hovering beside the leg), and the thigh strap wraps the leg axis instead
+      // of being a 19cm plank sticking out either side of a 15cm thigh.
+      { g: box(0.062, 0.175, 0.1), p: [0.098, -0.165, 0.02], c: V.dark },        // drop holster
+      { g: cyl(0.093, 0.032, 12), p: [0, -0.225, 0], c: V.dark },                // holster leg strap
+      { g: cyl(0.098, 0.028, 12), p: [0, -0.1, 0], c: V.dark },                  // upper strap
     ])
     S.lowerLeg = bake([
-      limb([0, -0.02, 0], [0, -0.4, 0], 0.061, V.cloth),
-      { g: box(0.105, 0.105, 0.155), p: [0, -0.445, 0.01], c: BOOT },            // boot
-      { g: box(0.095, 0.07, 0.1), p: [0, -0.462, 0.115], c: BOOT },              // toe
+      limb([0, -0.01, 0], [0, -0.12, 0.004], 0.062, V.cloth, 0.074),             // calf swell
+      limb([0, -0.12, 0.004], [0, -0.4, -0.005], 0.074, V.cloth, 0.047),         // down to the ankle
+      { g: box(0.12, 0.105, 0.175), p: [0, -0.44, 0.022], c: BOOT },             // boot
+      { g: box(0.108, 0.07, 0.105), p: [0, -0.458, 0.128], c: BOOT },            // toe
+      { g: box(0.122, 0.03, 0.178), p: [0, -0.478, 0.024], c: SHADE },           // welt (contact shade)
     ])
     return S
   }
@@ -258,7 +326,28 @@ export function initEnemies(G) {
     return m
   }
 
-  function makeSoldier(vi, pack) {
+  // Contact occlusion under the boots. The sun shadow lands off to the side, so
+  // without this the feet read as pasted onto the ground plane with a hard,
+  // uniformly-lit seam. Shared geometry + shared material: one extra draw per
+  // soldier, no per-frame work.
+  const contactGeo = new THREE.PlaneGeometry(0.8, 0.8).rotateX(-Math.PI / 2)
+  const contactMat = (() => {
+    const c = document.createElement('canvas')
+    c.width = c.height = 64
+    const x = c.getContext('2d')
+    const g = x.createRadialGradient(32, 32, 2, 32, 32, 31)
+    g.addColorStop(0, 'rgba(255,255,255,0.9)')
+    g.addColorStop(0.42, 'rgba(255,255,255,0.42)')
+    g.addColorStop(1, 'rgba(255,255,255,0)')
+    x.fillStyle = g
+    x.fillRect(0, 0, 64, 64)
+    return new THREE.MeshBasicMaterial({
+      map: new THREE.CanvasTexture(c), color: '#241c12',
+      transparent: true, opacity: 0.5, depthWrite: false,
+    })
+  })()
+
+  function makeSoldier(vi, pack, hat) {
     const S = geoSets[vi]
     const root = new THREE.Group()
     const pelvis = new THREE.Group(); pelvis.position.y = 0.98
@@ -267,19 +356,22 @@ export function initEnemies(G) {
     const torsoMesh = mkMesh(pack ? S.torsoPack : S.torso)
     const headG = new THREE.Group(); headG.position.y = 0.5
     const headMesh = mkMesh(S.head); headMesh.castShadow = false
-    const helmetMesh = mkMesh(S.helmet)
+    const helmetMesh = mkMesh(hat ? S.hat : S.helmet)
     const arms = new THREE.Group(); arms.position.set(0, 0.36, 0.03)
     const armsMesh = mkMesh(S.arms)
-    const muzzle = new THREE.Object3D(); muzzle.position.set(0.03, -0.064, 0.76)
-    const hipL = new THREE.Group(); hipL.position.set(-0.12, -0.04, 0)
-    const hipR = new THREE.Group(); hipR.position.set(0.12, -0.04, 0)
+    const muzzle = new THREE.Object3D(); muzzle.position.set(RIFLE_X, -0.066, 0.83)
+    const contact = new THREE.Mesh(contactGeo, contactMat)
+    contact.position.y = 0.02
+    contact.renderOrder = -1
+    const hipL = new THREE.Group(); hipL.position.set(-0.105, -0.04, 0)
+    const hipR = new THREE.Group(); hipR.position.set(0.105, -0.04, 0)
     const ulL = mkMesh(S.upperLeg)
     const ulR = mkMesh(S.upperLegH)
     const kneeL = new THREE.Group(); kneeL.position.y = -0.44
     const kneeR = new THREE.Group(); kneeR.position.y = -0.44
     const llL = mkMesh(S.lowerLeg)
     const llR = mkMesh(S.lowerLeg)
-    root.add(pelvis)
+    root.add(pelvis, contact)
     pelvis.add(pelvisMesh, torso, hipL, hipR)
     torso.add(torsoMesh, headG, arms)
     headG.add(headMesh, helmetMesh)
@@ -287,7 +379,7 @@ export function initEnemies(G) {
     hipL.add(ulL, kneeL); kneeL.add(llL)
     hipR.add(ulR, kneeR); kneeR.add(llR)
     return {
-      root, pelvis, torso, headG, helmetMesh, arms, muzzle,
+      root, pelvis, torso, headG, helmetMesh, arms, muzzle, contact,
       hipL, hipR, kneeL, kneeR,
       meshes: [pelvisMesh, torsoMesh, headMesh, helmetMesh, armsMesh, ulL, ulR, llL, llR],
       hitHead: [headMesh, helmetMesh],
@@ -395,9 +487,10 @@ export function initEnemies(G) {
 
   function spawnOne(pos, flank) {
     const vi = (Math.random() * 3) | 0
-    const model = makeSoldier(vi, Math.random() < 0.35)
-    const h = randRange(0.95, 1.05)     // height variation
-    const bulk = randRange(0.92, 1.08)  // build variation
+    const pack = Math.random() < 0.35
+    const model = makeSoldier(vi, pack, !pack && Math.random() < 0.38)
+    const h = randRange(0.94, 1.07)     // height variation (reads at 25m)
+    const bulk = randRange(0.94, 1.06)  // build variation
     model.root.scale.set(bulk, h, bulk)
     const e = {
       root: model.root, model,
@@ -443,6 +536,7 @@ export function initEnemies(G) {
           }
           releaseCover(e)
           unregisterHitboxes(e)
+          e.model.contact.visible = false   // feet leave the ground on the fall
           // per-corpse material clone so the fade-out doesn't touch live soldiers
           // Material.copy() does not carry onBeforeCompile, so a bare clone
           // would drop the rim and make corpses pop a shade darker on death.

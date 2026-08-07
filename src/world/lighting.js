@@ -6,22 +6,35 @@ import * as THREE from 'three'
 export function initLighting(G) {
   const { scene } = G
 
-  const dir = G.sky?.sunDir ?? new THREE.Vector3(0.76, 0.48, 0.42).normalize()
+  const dir = G.sky?.sunDir ?? new THREE.Vector3(0.80, 0.325, 0.45).normalize()
 
   // ------------------------------------------------------------------- sun
   // Warm gold key light. This has to dominate: with the old 3.1 against 1.9
   // units of omnidirectional fill the on-screen key:fill ratio collapsed to
   // 1.12:1 and buildings had no form at all. Real golden-hour desert runs
-  // 8:1 to 15:1 in linear. At 5.0 against 0.4 of hemisphere fill, a fully
-  // sun-facing plaster wall lands ~215 on screen and its shade side ~55-75,
-  // i.e. roughly four stops of separation through ACES at exposure 1.12.
-  const sun = new THREE.DirectionalLight('#ffd9a3', 5.0)
+  // 8:1 to 15:1 in linear. At 5.4 against 0.45 of environment and 0.22 of
+  // hemisphere, a fully sun-facing plaster wall lands ~235 on screen and its
+  // shade side ~120 (albedo 0.6), which is ~10:1 in linear.
+  //
+  // Nudged up from 5.0 because the sun dropped from 29 to 19.5 degrees: a
+  // horizontal sand plane loses a third of its N.L at the shallower angle, and
+  // the ground is most of the frame. Vertical surfaces gain, which is exactly
+  // the raking-light read we want.
+  const sun = new THREE.DirectionalLight('#ffd9a3', 5.4)
   const SUN_DIST = 150
   sun.position.copy(dir).multiplyScalar(SUN_DIST)
   sun.castShadow = true
   sun.shadow.mapSize.set(4096, 4096)
-  sun.shadow.camera.near = 30
-  sun.shadow.camera.far = 320
+  // At 19.5 degrees the light sits only ~50m off the ground at SUN_DIST and
+  // the box is much more oblique to it, so the old near=30/far=320 no longer
+  // encloses the arena: the near corner of the ortho box now sits ~74 units
+  // from the light and the far ground corner ~246, with tall casters between.
+  // Kept to a 275-unit span rather than opening it wide, because shadow.bias
+  // is expressed in NORMALISED depth — widening the range silently scales the
+  // world-space offset with it and re-introduces the peter-panning the
+  // normalBias comment below is about.
+  sun.shadow.camera.near = 25
+  sun.shadow.camera.far = 300
   const S = 72 // half-extent: covers the whole 90x90 arena as it follows the player
   sun.shadow.camera.left = -S
   sun.shadow.camera.right = S
@@ -38,7 +51,7 @@ export function initLighting(G) {
   // ----------------------------------------------------------- sand bounce
   // Weak upward warm light: fakes GI bounce off the sand onto undersides.
   // Only downward-facing normals see it, so it costs no contrast on walls.
-  const bounce = new THREE.DirectionalLight('#d89a58', 0.16)
+  const bounce = new THREE.DirectionalLight('#d89a58', 0.13)
   bounce.position.set(0, -30, 0) // below ground, shining straight up
   scene.add(bounce)
   scene.add(bounce.target)
@@ -63,18 +76,75 @@ export function initLighting(G) {
     const pmrem = new THREE.PMREMGenerator(G.renderer)
     const probeScene = new THREE.Scene()
     // Reuse the live sky geometry/material — same gradient, clouds and disc.
-    probeScene.add(new THREE.Mesh(G.sky.mesh.geometry, G.sky.mesh.material))
+    // PMREMGenerator allocates its cube target with depthBuffer: false, so
+    // ordering inside the probe is PURE PAINTER'S ALGORITHM: renderOrder, then
+    // distance, then object id. Nothing depth-tests. Both meshes are spheres
+    // centred on the camera, so whichever draws last simply wins every texel
+    // it covers — which is why the explicit renderOrder below is load-bearing
+    // and not decoration.
+    const skyProbe = new THREE.Mesh(G.sky.mesh.geometry, G.sky.mesh.material)
+    skyProbe.renderOrder = 0
+    probeScene.add(skyProbe)
+
     // Lower hemisphere: the sand dome the sky shader doesn't draw. Without it
-    // the probe returns black below the horizon and undersides go dead.
+    // the probe's downward directions carry only the sky's below-horizon dust
+    // colour and undersides read wrong.
+    //
+    // This used to be a FULL SphereGeometry with scale.y = -1, which does not
+    // make a hemisphere — a sphere is symmetric under that flip. So it was a
+    // complete opaque sphere of one flat brown drawn AFTER the sky into a
+    // depth-less target: the probe was 100% uniform #8a6a44 in every
+    // direction. The "sky IBL" was a flat brown ball. Everything the frames
+    // were accused of — no hue travel down a shade wall, no cool fill against
+    // the warm key, mean chroma stuck at 0.5-0.7 with two hues in the entire
+    // image — follows from that one line.
+    //
+    // Real lower hemisphere via thetaStart, drawn after the sky so it covers
+    // the sky's below-horizon dust, and the bounce is directional: hot and
+    // saturated on the sun-facing azimuth, cool and dim opposite, darkening
+    // toward nadir. A constant colour gives every downward normal identical
+    // bounce, which is the directionless fill this probe exists to avoid.
     const sandDome = new THREE.Mesh(
-      new THREE.SphereGeometry(690, 16, 8),
-      new THREE.MeshBasicMaterial({ color: '#8a6a44', side: THREE.BackSide }))
-    sandDome.scale.y = -1 // flip so the visible half sits below the horizon
+      new THREE.SphereGeometry(690, 24, 8, 0, Math.PI * 2, Math.PI * 0.5, Math.PI * 0.5),
+      new THREE.ShaderMaterial({
+        side: THREE.BackSide,
+        toneMapped: false,
+        uniforms: {
+          uSunXZ: { value: new THREE.Vector2(dir.x, dir.z).normalize() },
+          uHot: { value: new THREE.Color('#c08f52') },
+          uCool: { value: new THREE.Color('#61503f') },
+        },
+        vertexShader: /* glsl */`
+          varying vec3 vP;
+          void main() {
+            vP = position;
+            gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+          }`,
+        fragmentShader: /* glsl */`
+          uniform vec2 uSunXZ;
+          uniform vec3 uHot, uCool;
+          varying vec3 vP;
+          void main() {
+            vec3 d = normalize(vP);
+            float az = dot(normalize(vec2(d.x, d.z) + 1e-5), uSunXZ);
+            vec3 c = mix(uCool, uHot, pow(max(az, 0.0), 1.5));
+            c *= mix(1.0, 0.45, smoothstep(0.0, 0.85, -d.y)); // darker toward nadir
+            gl_FragColor = vec4(c, 1.0);
+          }`,
+      }))
+    sandDome.renderOrder = 1 // must paint over the sky's below-horizon dust
     probeScene.add(sandDome)
 
     const probe = pmrem.fromScene(probeScene, 0, 1, 1000)
     scene.environment = probe.texture
-    scene.environmentIntensity = 1.0
+    // Balance point, set by A/B capture rather than by argument. 0.45 was
+    // chosen to protect key:fill contrast, but with the probe fixed it put
+    // shade-side facades back into near-black and buried the pilasters, pipe
+    // runs and vents the environment pass had just added — the exact defect
+    // the probe exists to prevent. At 0.95 those faces read with full surface
+    // detail; the shadow term and GTAO carry the contrast instead, which is
+    // where contrast should come from (both are occludable; ambient is not).
+    scene.environmentIntensity = 0.95
     pmrem.dispose()
     sandDome.geometry.dispose()
     sandDome.material.dispose()

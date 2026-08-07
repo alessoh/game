@@ -17,11 +17,16 @@ function canvas(w, h = w) {
   return [c, c.getContext('2d')]
 }
 
+// Ground is the most grazing-angle surface in the frame; a hardcoded 8 throws
+// away most of the filtering the GPU is willing to give us. Set from the
+// renderer in initTextures, before any texture is built.
+let maxAniso = 8
+
 function baseTex(c, rx, ry) {
   const t = new THREE.CanvasTexture(c)
   t.wrapS = t.wrapT = THREE.RepeatWrapping
   t.repeat.set(rx, ry)
-  t.anisotropy = 8
+  t.anisotropy = maxAniso
   return t
 }
 function srgbTex(c, rx = 1, ry = rx) {
@@ -95,25 +100,33 @@ function grain(ctx, size, vary, rng) {
   ctx.putImageData(img, 0, 0)
 }
 
-// deterministic crack polylines. Call twice with the same seed to replay the
-// exact same crack layout onto a height canvas.
+// Deterministic crack network. Call twice with the same seed to replay the
+// exact same layout onto a height canvas.
+// A real fracture is not a constant-width squiggle: it opens at the origin,
+// tapers to nothing along the run, and sheds short branches at the kinks.
+// Drawing it as tapering segments is what stops damage reading as marker pen.
 function cracks(ctx, size, seed, n, color = 'rgba(28,24,19,0.55)', w = 1.4) {
   const rng = mulberry32(seed)
   ctx.strokeStyle = color
   ctx.lineCap = 'round'
-  for (let i = 0; i < n; i++) {
-    let x = rng() * size, y = rng() * size
-    let a = rng() * Math.PI * 2
-    ctx.lineWidth = w * (0.5 + rng())
-    ctx.beginPath(); ctx.moveTo(x, y)
-    const steps = 8 + ((rng() * 14) | 0)
+  const run = (x, y, a, len, w0, depth) => {
+    const steps = 6 + ((rng() * 9) | 0)
+    const d = len / steps
     for (let s = 0; s < steps; s++) {
-      a += (rng() - 0.5) * 1.15
-      x += Math.cos(a) * (4 + rng() * 11)
-      y += Math.sin(a) * (4 + rng() * 11)
-      ctx.lineTo(x, y)
+      a += (rng() - 0.5) * 0.9
+      const nx = x + Math.cos(a) * d, ny = y + Math.sin(a) * d
+      ctx.lineWidth = Math.max(0.22, w0 * (1 - s / steps) * (0.65 + rng() * 0.6))
+      ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(nx, ny); ctx.stroke()
+      x = nx; y = ny
+      if (depth < 2 && rng() < 0.18) {
+        run(x, y, a + (rng() < 0.5 ? -1 : 1) * (0.5 + rng() * 0.7),
+          len * (0.3 + rng() * 0.25), w0 * 0.5, depth + 1)
+      }
     }
-    ctx.stroke()
+  }
+  for (let i = 0; i < n; i++) {
+    run(rng() * size, rng() * size, rng() * Math.PI * 2,
+      size * (0.12 + rng() * 0.26), w * (0.7 + rng() * 0.7), 0)
   }
 }
 
@@ -184,22 +197,44 @@ function heightCanvas(size, base = 128) {
 // Wind ripples + granular grain. The large-scale ripple term stays weak (it
 // reads as ocean swell under raking light); the grain octaves carry the
 // close-range read, so they get the strength.
+// Ripple construction: a single fixed grating (the old kx=22/ky=6 sinusoid)
+// is phase-locked to the tile, so at grazing angles it reads as corduroy
+// banding and its repeat is visible right across the plaza. Instead: two
+// ripple trains at different angles, each phase-warped hard by its own fbm
+// and gated to separate patches by a third field, so no lattice survives.
+// Cycle counts stay integer — that is what keeps the tile seamless — but the
+// warp is strong enough (~10 rad) that the underlying periodicity is gone.
+function rippleField(S, seed) {
+  const warpA = fbmField(S, seed + 7, 3, 7)
+  const warpB = fbmField(S, seed + 181, 3, 5)
+  const mask = fbmField(S, seed + 233, 2, 3)
+  const out = new Float32Array(S * S)
+  const k1x = (2 * Math.PI * 19) / S, k1y = (2 * Math.PI * 7) / S
+  const k2x = (2 * Math.PI * -6) / S, k2y = (2 * Math.PI * 13) / S
+  for (let y = 0; y < S; y++) for (let x = 0; x < S; x++) {
+    const i = y * S + x
+    const r1 = Math.sin(k1x * x + k1y * y + warpA[i] * 9.5) * 0.5 + 0.5
+    const r2 = Math.sin(k2x * x + k2y * y + warpB[i] * 11.0) * 0.5 + 0.5
+    const g1 = clamp01((mask[i] - 0.34) * 2.6)
+    const g2 = clamp01((0.66 - mask[i]) * 2.6)
+    out[i] = clamp01(r1 * g1 + r2 * g2)
+  }
+  return out
+}
+
 let sandNormalC = null
 function ensureSandNormal() {
   if (sandNormalC) return sandNormalC
-  const S = 256
-  const rip = fbmField(S, 77, 3, 9)
+  const S = 512
+  const rip = rippleField(S, 70)
   const mot = fbmField(S, 11, 4, 6)
-  const fine = fbmField(S, 313, 2, 48)
-  const grit = fbmField(S, 907, 2, 104)
+  const fine = fbmField(S, 313, 3, 60)
+  const grit = fbmField(S, 907, 2, 150)
   const h = new Float32Array(S * S)
-  const kx = (2 * Math.PI * 22) / S, ky = (2 * Math.PI * 6) / S
-  for (let y = 0; y < S; y++) for (let x = 0; x < S; x++) {
-    const i = y * S + x
-    const ripple = Math.sin(kx * x + ky * y + rip[i] * 4.0) * 0.5 + 0.5
-    h[i] = mot[i] * 0.34 + ripple * 0.16 + fine[i] * 0.28 + grit[i] * 0.22
+  for (let i = 0; i < h.length; i++) {
+    h[i] = mot[i] * 0.32 + rip[i] * 0.15 + fine[i] * 0.29 + grit[i] * 0.24
   }
-  sandNormalC = normalCanvasFromField(h, S, 1.1)
+  sandNormalC = normalCanvasFromField(h, S, 1.15)
   sandNormalC._heightField = h
   return sandNormalC
 }
@@ -209,10 +244,10 @@ function ensureSandNormal() {
 let sandDetailC = null
 function ensureSandDetail() {
   if (sandDetailC) return sandDetailC
-  const S = 256
+  const S = 512
   const rng = mulberry32(6161)
-  const a = fbmField(S, 313, 3, 26)
-  const b = fbmField(S, 907, 2, 88)
+  const a = fbmField(S, 313, 3, 30)
+  const b = fbmField(S, 907, 2, 110)
   const [c, ctx] = canvas(S)
   const img = ctx.createImageData(S, S)
   const d = img.data
@@ -222,9 +257,11 @@ function ensureSandDetail() {
     d[i + 3] = 255
   }
   ctx.putImageData(img, 0, 0)
-  // gravel: bright grains and dark pits so the ground has readable aggregate
-  speckle(ctx, S, rng, 900, (r) => { const g = 150 + r() * 105; return [g, g, g] }, 1.5, 0.5)
-  speckle(ctx, S, rng, 520, (r) => { const g = 20 + r() * 55; return [g, g, g] }, 1.2, 0.45)
+  // Aggregate: at 2.6m per repeat this is what the player reads at 1-2m, so it
+  // needs real grain counts and a spread of sizes, not a sparse dusting.
+  speckle(ctx, S, rng, 2900, (r) => { const g = 150 + r() * 105; return [g, g, g] }, 2.6, 0.5)
+  speckle(ctx, S, rng, 1700, (r) => { const g = 20 + r() * 55; return [g, g, g] }, 2.1, 0.45)
+  speckle(ctx, S, rng, 700, (r) => { const g = 175 + r() * 70; return [g, g, g] }, 4.2, 0.35)
   grain(ctx, S, 12, rng)
   sandDetailC = c
   return sandDetailC
@@ -232,6 +269,8 @@ function ensureSandDetail() {
 
 export function initTextures(G) {
   const T = {}
+  // cap at 16: past that the cost is real and the gain is not
+  maxAniso = Math.min(16, Math.max(8, G.renderer?.capabilities?.getMaxAnisotropy?.() || 8))
 
   // ------------------------------------------------------------------ sand
   T.sand = (repeat = 24) => {
@@ -240,26 +279,34 @@ export function initTextures(G) {
     const S = 512
     const rng = mulberry32(101)
     const mot = fbmField(S, 11, 4, 6)
-    const rip = fbmField(S, 77, 3, 9)
+    const rip = rippleField(S, 70)
+    // broad wind zoning: compacted browner ground vs pale drifted sand, at a
+    // scale far larger than the ripples so the dunes are not one flat value
+    const macro = fbmField(S, 57, 2, 2)
     const [c, ctx] = canvas(S)
     const img = ctx.createImageData(S, S)
     const d = img.data
     // sun-bleached tan, gentle shading (lighting rig is calibrated: keep bright)
-    const kx = (2 * Math.PI * 22) / S, ky = (2 * Math.PI * 6) / S
-    for (let y = 0; y < S; y++) for (let x = 0; x < S; x++) {
-      const i = y * S + x
-      const ripple = Math.sin(kx * x + ky * y + rip[i] * 4.0) * 0.5 + 0.5
-      const h = mot[i] * 0.62 + ripple * 0.38
+    for (let i = 0; i < S * S; i++) {
+      const h = mot[i] * 0.62 + rip[i] * 0.38
       const m = 0.9 + 0.14 * h
+      const t = clamp01((macro[i] - 0.28) * 1.7)
       const p = i * 4
-      d[p] = 213 * m; d[p + 1] = 183 * m; d[p + 2] = 139 * m; d[p + 3] = 255
+      d[p] = L(196, 224, t) * m
+      d[p + 1] = L(163, 194, t) * m
+      d[p + 2] = L(117, 152, t) * m
+      d[p + 3] = 255
     }
     ctx.putImageData(img, 0, 0)
     // pebbles + dark flecks
-    speckle(ctx, S, rng, 190, (r) => {
+    speckle(ctx, S, rng, 520, (r) => {
       const g = 130 + r() * 90
       return [g, g * 0.86, g * 0.64]
-    }, 1.5, 0.18)
+    }, 1.9, 0.2)
+    speckle(ctx, S, rng, 260, (r) => {
+      const g = 60 + r() * 50
+      return [g, g * 0.9, g * 0.76]
+    }, 1.5, 0.22)
     grain(ctx, S, 6, rng)
     const m = new THREE.MeshStandardMaterial({
       map: srgbTex(c, repeat),
@@ -455,13 +502,13 @@ export function initTextures(G) {
     grain(ctx, S, 6, rng)
     // painted steel: broad soft highlight, with worn/polished streaks pulling
     // parts of it sharper. Flat-black metals were the biggest material tell.
-    const [rc, rctx] = heightCanvas(S, 110)
-    multiplyField(rctx, S, fbmField(S, 52, 3, 4), 150, 255)
+    const [rc, rctx] = heightCanvas(S, 100)
+    multiplyField(rctx, S, fbmField(S, 52, 3, 4), 140, 255)
     rctx.fillStyle = 'rgba(60,60,60,0.5)'
     for (let i = 0; i < 40; i++) rctx.fillRect(rng() * S, rng() * S, 10 + rng() * 70, 1 + rng() * 2)
     const m = new THREE.MeshStandardMaterial({
       map: srgbTex(c, 1), roughnessMap: linTex(rc, 1),
-      roughness: 1, metalness: 0.62,
+      roughness: 1, metalness: 0.82,
     })
     cache.set(key, m)
     return m
@@ -592,37 +639,215 @@ export function initTextures(G) {
   }
 
   // ------------------------------------------------------------ corrugated
+  // Corrugated sheet under a raking low sun is *entirely* a specular story:
+  // alternating highlight and shadow bands along the flutes. That needs a
+  // strong flute profile in the normal, a roughness low enough to actually
+  // glint, and roughness variation so the glint breaks up rather than reading
+  // as plastic. Rust is concentrated where water sits: fastener rows and the
+  // bottom hem.
   T.corrugated = () => {
     if (cache.has('corr')) return cache.get('corr')
     const rng = mulberry32(909)
-    const S = 128
+    const S = 256
     const [c, ctx] = canvas(S)
     const [hc, hctx] = heightCanvas(S, 128)
+    const FL = 10 // flutes per tile (integer keeps the wrap seamless)
     for (let x = 0; x < S; x++) {
-      const s = Math.sin((x / S) * Math.PI * 2 * 8)
-      const g = 118 + s * 26
-      ctx.fillStyle = `rgb(${g | 0},${(g * 1.02) | 0},${(g * 1.04) | 0})`
+      const s = Math.sin((x / S) * Math.PI * 2 * FL)
+      const g = 116 + s * 34
+      ctx.fillStyle = `rgb(${g | 0},${(g * 1.02) | 0},${(g * 1.05) | 0})`
       ctx.fillRect(x, 0, 1, S)
-      const hgt = 128 + s * 90
+      const hgt = 128 + s * 118
       hctx.fillStyle = `rgb(${hgt | 0},${hgt | 0},${hgt | 0})`
       hctx.fillRect(x, 0, 1, S)
     }
     // rust streaks running down
-    for (let i = 0; i < 16; i++) {
+    for (let i = 0; i < 22; i++) {
       const x = rng() * S
       const g = ctx.createLinearGradient(0, 0, 0, S)
-      g.addColorStop(0, `rgba(120,62,26,${0.12 + rng() * 0.22})`)
+      g.addColorStop(0, `rgba(120,62,26,${0.12 + rng() * 0.24})`)
       g.addColorStop(1, 'rgba(120,62,26,0)')
       ctx.fillStyle = g
-      ctx.fillRect(x, 0, 2 + rng() * 5, S)
+      ctx.fillRect(x, 0, 3 + rng() * 8, S)
+    }
+    // fastener rows: washer + a rust bloom bleeding down from each
+    const [rc, rctx] = heightCanvas(S, 108)
+    multiplyField(rctx, S, fbmField(S, 53, 3, 5), 150, 255)
+    for (const fy of [S * 0.08, S * 0.5, S * 0.92]) {
+      for (let f = 0; f < FL; f++) {
+        const fx = (f + 0.25) * (S / FL)
+        const bg = ctx.createRadialGradient(fx, fy, 1, fx, fy, 9)
+        bg.addColorStop(0, 'rgba(122,58,22,0.55)')
+        bg.addColorStop(1, 'rgba(122,58,22,0)')
+        ctx.fillStyle = bg
+        ctx.beginPath(); ctx.arc(fx, fy, 9, 0, 7); ctx.fill()
+        const st = ctx.createLinearGradient(0, fy, 0, fy + 26)
+        st.addColorStop(0, 'rgba(112,54,20,0.4)')
+        st.addColorStop(1, 'rgba(112,54,20,0)')
+        ctx.fillStyle = st
+        ctx.fillRect(fx - 2, fy, 4, 26)
+        ctx.fillStyle = 'rgba(58,52,46,0.8)'
+        ctx.beginPath(); ctx.arc(fx, fy, 2.1, 0, 7); ctx.fill()
+        hctx.fillStyle = '#f0f0f0'
+        hctx.beginPath(); hctx.arc(fx, fy, 2.4, 0, 7); hctx.fill()
+        rctx.fillStyle = 'rgba(210,210,210,0.7)'
+        rctx.beginPath(); rctx.arc(fx, fy, 8, 0, 7); rctx.fill()
+      }
     }
     grain(ctx, S, 7, rng)
-    const nrm = normalCanvasFromField(fieldFromCanvas(hc), S, 2.6)
+    const nrm = normalCanvasFromField(fieldFromCanvas(hc), S, 3.4)
     const m = new THREE.MeshStandardMaterial({
       map: srgbTex(c, 1), normalMap: linTex(nrm, 1),
-      roughness: 0.55, metalness: 0.55,
+      roughnessMap: linTex(rc, 1), roughness: 1, metalness: 0.72,
     })
+    m.normalScale.set(1.5, 1.5)
     cache.set('corr', m)
+    return m
+  }
+
+  // ------------------------------------------------------- painted sheet
+  // The compound is one tan hue ramp end to end. Painted steel is the cheapest
+  // complement: a saturated colour chipped back to red-oxide primer and bare
+  // galvanising at the edges, so it is weathered rather than toy-bright.
+  T.painted = (tint = '#3d6e70') => {
+    const key = 'paint' + tint
+    if (cache.has(key)) return cache.get(key)
+    const rng = mulberry32(1471)
+    const S = 256
+    const [c, ctx] = canvas(S)
+    ctx.fillStyle = '#6b4326' // primer / rust underneath
+    ctx.fillRect(0, 0, S, S)
+    multiplyField(ctx, S, fbmField(S, 57, 3, 4), 160, 255)
+    // paint coat, punched through where it has flaked
+    const coat = fbmField(S, 61, 4, 6)
+    const [pc, pctx] = canvas(S)
+    pctx.fillStyle = tint
+    pctx.fillRect(0, 0, S, S)
+    multiplyField(pctx, S, fbmField(S, 63, 3, 5), 176, 255)
+    const pim = pctx.getImageData(0, 0, S, S)
+    const pd = pim.data
+    for (let p = 0, i = 0; p < coat.length; p++, i += 4) {
+      pd[i + 3] = coat[p] > 0.36 ? 255 : (coat[p] > 0.3 ? 150 : 0)
+    }
+    pctx.putImageData(pim, 0, 0)
+    ctx.drawImage(pc, 0, 0)
+    // scratches down to bright metal + dust film at the bottom
+    ctx.strokeStyle = 'rgba(196,198,196,0.4)'
+    for (let i = 0; i < 40; i++) {
+      ctx.lineWidth = 0.6 + rng() * 1.1
+      const x = rng() * S, y = rng() * S, a = rng() * Math.PI * 2, l = 8 + rng() * 46
+      ctx.beginPath(); ctx.moveTo(x, y)
+      ctx.lineTo(x + Math.cos(a) * l, y + Math.sin(a) * l); ctx.stroke()
+    }
+    const dg = ctx.createLinearGradient(0, S * 0.68, 0, S)
+    dg.addColorStop(0, 'rgba(150,126,90,0)')
+    dg.addColorStop(1, 'rgba(150,126,90,0.42)')
+    ctx.fillStyle = dg
+    ctx.fillRect(0, S * 0.68, S, S * 0.32)
+    grain(ctx, S, 7, rng)
+    const [rc, rctx] = heightCanvas(S, 96)
+    multiplyField(rctx, S, fbmField(S, 67, 3, 5), 140, 255)
+    const rim = rctx.getImageData(0, 0, S, S)
+    const rd = rim.data
+    for (let p = 0, i = 0; p < coat.length; p++, i += 4) {
+      if (coat[p] <= 0.36) { rd[i] = rd[i + 1] = rd[i + 2] = 226 } // bare metal is rough
+    }
+    rctx.putImageData(rim, 0, 0)
+    const m = new THREE.MeshStandardMaterial({
+      map: srgbTex(c, 1), roughnessMap: linTex(rc, 1),
+      roughness: 1, metalness: 0.45,
+    })
+    cache.set(key, m)
+    return m
+  }
+
+  // ------------------------------------------------------------ wall grime
+  // Transparent wash hung a few cm proud of a facade. Shade-side walls get no
+  // light to model their relief, so the only thing that breaks them up is
+  // albedo variation: run-off below sills, AC drip trails, splash at the base.
+  T.stain = () => {
+    if (cache.has('stain')) return cache.get('stain')
+    const S = 128
+    const rng = mulberry32(2727)
+    const [c, ctx] = canvas(S)
+    const [ac, actx] = canvas(S)
+    ctx.fillStyle = '#3b3327'
+    ctx.fillRect(0, 0, S, S)
+    multiplyField(ctx, S, fbmField(S, 141, 3, 6), 150, 255)
+    actx.fillStyle = '#000'
+    actx.fillRect(0, 0, S, S)
+    // a fan of streaks widening downward, fading out at the tail
+    for (let i = 0; i < 26; i++) {
+      const x = 8 + rng() * (S - 16), w = 2 + rng() * 13
+      const len = S * (0.35 + rng() * 0.62)
+      const g = actx.createLinearGradient(0, 0, 0, len)
+      const a = 0.3 + rng() * 0.55
+      g.addColorStop(0, `rgba(255,255,255,${a})`)
+      g.addColorStop(0.35, `rgba(255,255,255,${a * 0.7})`)
+      g.addColorStop(1, 'rgba(255,255,255,0)')
+      actx.fillStyle = g
+      actx.fillRect(x - w / 2, 0, w, len)
+    }
+    const cap = actx.createLinearGradient(0, 0, 0, S * 0.12)
+    cap.addColorStop(0, 'rgba(0,0,0,1)')
+    cap.addColorStop(1, 'rgba(0,0,0,0)')
+    actx.globalCompositeOperation = 'destination-out'
+    actx.fillStyle = cap
+    actx.fillRect(0, 0, S, S * 0.12)
+    actx.globalCompositeOperation = 'source-over'
+    grain(ctx, S, 8, rng)
+    const t = srgbTex(c, 1)
+    const at = linTex(ac, 1)
+    t.wrapS = t.wrapT = at.wrapS = at.wrapT = THREE.ClampToEdgeWrapping
+    const m = new THREE.MeshStandardMaterial({
+      map: t, alphaMap: at, transparent: true, depthWrite: false,
+      opacity: 0.72, roughness: 1, metalness: 0,
+      polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2,
+    })
+    cache.set('stain', m)
+    return m
+  }
+
+  // -------------------------------------------------- ground contact decal
+  // Soft dust/AO fillet laid flat under a prop. Objects that meet the sand on
+  // a clean straight line read as pasted onto a photograph; a darkening that
+  // feathers out over half a metre is what buries them in the desert.
+  T.contact = () => {
+    if (cache.has('contact')) return cache.get('contact')
+    const S = 128
+    const rng = mulberry32(3131)
+    const [c, ctx] = canvas(S)
+    ctx.fillStyle = '#2e2318' // warm dark, not black: dust shadow keeps hue
+    ctx.fillRect(0, 0, S, S)
+    const [ac, actx] = canvas(S)
+    actx.fillStyle = '#000'
+    actx.fillRect(0, 0, S, S)
+    const g = actx.createRadialGradient(S / 2, S / 2, S * 0.08, S / 2, S / 2, S * 0.5)
+    g.addColorStop(0, 'rgba(255,255,255,0.85)')
+    g.addColorStop(0.42, 'rgba(255,255,255,0.42)')
+    g.addColorStop(1, 'rgba(255,255,255,0)')
+    actx.fillStyle = g
+    actx.fillRect(0, 0, S, S)
+    // ragged edge: the fillet is wind-blown dust, not an airbrushed circle
+    for (let i = 0; i < 90; i++) {
+      const a = rng() * Math.PI * 2, r = S * (0.2 + rng() * 0.28)
+      const rr = 3 + rng() * 12
+      const rg = actx.createRadialGradient(
+        S / 2 + Math.cos(a) * r, S / 2 + Math.sin(a) * r, 1,
+        S / 2 + Math.cos(a) * r, S / 2 + Math.sin(a) * r, rr)
+      rg.addColorStop(0, `rgba(255,255,255,${0.1 + rng() * 0.2})`)
+      rg.addColorStop(1, 'rgba(255,255,255,0)')
+      actx.fillStyle = rg
+      actx.beginPath(); actx.arc(S / 2 + Math.cos(a) * r, S / 2 + Math.sin(a) * r, rr, 0, 7); actx.fill()
+    }
+    const t = srgbTex(c, 1), at = linTex(ac, 1)
+    t.wrapS = t.wrapT = at.wrapS = at.wrapT = THREE.ClampToEdgeWrapping
+    const m = new THREE.MeshStandardMaterial({
+      map: t, alphaMap: at, transparent: true, depthWrite: false,
+      opacity: 0.45, roughness: 1, metalness: 0,
+      polygonOffset: true, polygonOffsetFactor: -3, polygonOffsetUnits: -3,
+    })
+    cache.set('contact', m)
     return m
   }
 
@@ -799,6 +1024,35 @@ export function initTextures(G) {
     // low-freq mottling (built small, scaled up)
     multiplyField(ctx, S, fbmField(512, 45, 4, 5), 212, 255)
 
+    // Macro zoning at 8-16m: broad sheets of dark wind-scoured compacted dirt
+    // against pale drifted sand, with a hue shift as well as a value shift.
+    // Without this the plaza is one colour at every distance, which is the
+    // single loudest "flat ground" tell in a wide frame.
+    {
+      const MS = 256
+      const f1 = fbmField(MS, 4711, 3, 8)
+      const f2 = fbmField(MS, 5711, 2, 3)
+      const [mc, mctx] = canvas(MS)
+      const mi = mctx.createImageData(MS, MS)
+      const md = mi.data
+      for (let p = 0, i = 0; p < f1.length; p++, i += 4) {
+        const v = clamp01(f1[p] * 0.62 + f2[p] * 0.38)
+        const dark = clamp01((0.46 - v) * 3.6)   // compacted, browner
+        const pale = clamp01((v - 0.58) * 3.4)   // drifted, creamier
+        md[i] = L(L(214, 150, dark), 252, pale)
+        md[i + 1] = L(L(206, 128, dark), 250, pale)
+        md[i + 2] = L(L(194, 100, dark), 244, pale)
+        md[i + 3] = 255
+      }
+      mctx.putImageData(mi, 0, 0)
+      ctx.save()
+      ctx.globalCompositeOperation = 'multiply'
+      ctx.globalAlpha = 0.8
+      if ('filter' in ctx) ctx.filter = 'blur(4px)'
+      ctx.drawImage(mc, 0, 0, S, S)
+      ctx.restore()
+    }
+
     // dirt zones
     for (const dz of features.dirt || []) {
       const g = ctx.createRadialGradient(px(dz.x), py(dz.z), 2, px(dz.x), py(dz.z), dz.r * k)
@@ -816,11 +1070,22 @@ export function initTextures(G) {
       ctx.strokeRect(px(p.x - p.w / 2), py(p.z - p.d / 2), p.w * k, p.d * k)
       cracks(ctx, S, 500 + ((p.x * 7 + p.z * 13) | 0), 3, 'rgba(20,18,14,0.5)', 2)
     }
-    // tire tracks: pairs of soft dashed dark lines
+    // Tire tracks: a broad soft compaction band the vehicle churned up, then
+    // the two dashed tread lines inside it. The band is what actually reads at
+    // 30m; the dashes are the close-range detail.
     for (const track of features.tracks || []) {
+      ctx.lineJoin = ctx.lineCap = 'round'
+      ctx.strokeStyle = 'rgba(88,70,48,0.20)'
+      ctx.lineWidth = 2.4 * k
+      ctx.beginPath()
+      track.forEach((p, i) => {
+        const X = px(p.x), Y = py(p.z)
+        if (i === 0) ctx.moveTo(X, Y); else ctx.lineTo(X, Y)
+      })
+      ctx.stroke()
       for (const off of [-0.55, 0.55]) {
-        ctx.strokeStyle = 'rgba(70,55,38,0.34)'
-        ctx.lineWidth = 0.42 * k
+        ctx.strokeStyle = 'rgba(62,48,32,0.40)'
+        ctx.lineWidth = 0.5 * k
         ctx.setLineDash([14, 9])
         ctx.beginPath()
         track.forEach((p, i) => {
@@ -831,6 +1096,7 @@ export function initTextures(G) {
         ctx.stroke()
         ctx.setLineDash([])
       }
+      ctx.lineCap = 'butt'
     }
     // contact AO under buildings / walls. Drawn into its own layer and blurred
     // before compositing — hard nested fillRects read as a stepped rectangular
@@ -964,18 +1230,63 @@ export function initTextures(G) {
   }
 
   // ---------------------------------------------------------------- rubber
+  // Tyres were flat black cutouts. On a torus u runs around the wheel and v
+  // around the section, so tread blocks are bars in u confined to the outer
+  // bands of v, sidewall lettering sits mid-v, and the dust that always
+  // collects in the well goes in the middle. Rubber also is not chalk: a
+  // moderate roughness with variation gives it a sheen the matte dielectrics
+  // around it do not have.
   T.rubber = () => {
     if (cache.has('rubber')) return cache.get('rubber')
     const rng = mulberry32(121)
-    const S = 128
+    const S = 256
     const [c, ctx] = canvas(S)
+    const [hc, hctx] = heightCanvas(S, 118)
     ctx.fillStyle = '#221f1e'
     ctx.fillRect(0, 0, S, S)
     multiplyField(ctx, S, fbmField(S, 122, 3, 6), 190, 255)
-    // dusty desert film
-    speckle(ctx, S, rng, 60, (r) => [150 + r() * 50, 132 + r() * 40, 100 + r() * 30], 1.6, 0.1)
+    // tread blocks: 20 lugs around the wheel, chevroned, on both outer bands
+    const LUG = 20
+    for (let i = 0; i < LUG; i++) {
+      const x = (i + 0.5) * (S / LUG)
+      for (const [y0, y1] of [[0, S * 0.2], [S * 0.8, S]]) {
+        ctx.fillStyle = `rgba(${18 + rng() * 12 | 0},${16 + rng() * 10 | 0},${15 + rng() * 10 | 0},0.9)`
+        ctx.fillRect(x - S / LUG * 0.3, y0, (S / LUG) * 0.6, y1 - y0)
+        hctx.fillStyle = '#e6e6e6'
+        hctx.fillRect(x - S / LUG * 0.3, y0, (S / LUG) * 0.6, y1 - y0)
+      }
+      // circumferential groove
+      hctx.fillStyle = '#2a2a2a'
+      hctx.fillRect(0, S * 0.1 - 3, S, 6)
+      hctx.fillRect(0, S * 0.9 - 3, S, 6)
+    }
+    // sidewall: raised bead ring + faint lettering ticks
+    for (const y of [S * 0.3, S * 0.7]) {
+      hctx.fillStyle = '#d0d0d0'
+      hctx.fillRect(0, y - 2, S, 4)
+      ctx.fillStyle = 'rgba(96,92,88,0.30)'
+      ctx.fillRect(0, y - 1, S, 2)
+    }
+    for (let i = 0; i < 46; i++) {
+      ctx.fillStyle = 'rgba(120,116,110,0.22)'
+      ctx.fillRect(rng() * S, S * (0.4 + rng() * 0.2), 2 + rng() * 5, 3)
+    }
+    // dust settled in the well
+    const dg = ctx.createLinearGradient(0, S * 0.36, 0, S * 0.64)
+    dg.addColorStop(0, 'rgba(176,150,110,0)')
+    dg.addColorStop(0.5, 'rgba(176,150,110,0.4)')
+    dg.addColorStop(1, 'rgba(176,150,110,0)')
+    ctx.fillStyle = dg
+    ctx.fillRect(0, S * 0.36, S, S * 0.28)
+    speckle(ctx, S, rng, 130, (r) => [150 + r() * 50, 132 + r() * 40, 100 + r() * 30], 1.8, 0.12)
     grain(ctx, S, 6, rng)
-    const m = new THREE.MeshStandardMaterial({ map: srgbTex(c, 1), roughness: 0.96, metalness: 0 })
+    const nrm = normalCanvasFromField(fieldFromCanvas(hc), S, 2.4)
+    const [rc, rctx] = heightCanvas(S, 178)
+    multiplyField(rctx, S, fbmField(S, 124, 3, 6), 170, 255)
+    const m = new THREE.MeshStandardMaterial({
+      map: srgbTex(c, 1), normalMap: linTex(nrm, 1),
+      roughnessMap: linTex(rc, 1), roughness: 1, metalness: 0.04,
+    })
     cache.set('rubber', m)
     return m
   }
@@ -992,15 +1303,16 @@ export function initTextures(G) {
   // Cheap but *not* blank: mottled plaster, a floor string-course every 3m,
   // and a punched window grid at three value steps. Tiles at 6m/repeat so a
   // 5m shack and a 20m block both read as buildings, not painted cubes.
-  T.distant = () => {
-    if (cache.has('dist')) return cache.get('dist')
+  T.distant = (tint = '#ab9a7c', seed = 1313) => {
+    const key = 'dist' + tint
+    if (cache.has(key)) return cache.get(key)
     const S = 256
-    const rng = mulberry32(1313)
+    const rng = mulberry32(seed)
     const [c, ctx] = canvas(S)
-    ctx.fillStyle = '#ab9a7c'
+    ctx.fillStyle = tint
     ctx.fillRect(0, 0, S, S)
-    multiplyField(ctx, S, fbmField(S, 71, 4, 5), 176, 255)
-    multiplyField(ctx, S, fbmField(S, 73, 2, 2), 200, 255)
+    multiplyField(ctx, S, fbmField(S, seed + 71, 4, 5), 176, 255)
+    multiplyField(ctx, S, fbmField(S, seed + 73, 2, 2), 200, 255)
     const HALF = S / 2 // 3m: one storey
     // floor string-course + its shadow
     for (let i = 0; i < 2; i++) {
@@ -1030,7 +1342,7 @@ export function initTextures(G) {
     const m = new THREE.MeshStandardMaterial({
       map: srgbTex(c, 1), roughness: 0.95, metalness: 0,
     })
-    cache.set('dist', m)
+    cache.set(key, m)
     return m
   }
 
@@ -1058,7 +1370,7 @@ export function initTextures(G) {
     cracks(ctx, S, 1818, 2, 'rgba(190,180,164,0.35)', 0.9)
     speckle(ctx, S, rng, 60, (r) => { const v = 120 + r() * 90; return [v, v * 0.94, v * 0.8] }, 1.2, 0.2)
     const m = new THREE.MeshStandardMaterial({
-      map: srgbTex(c, 1), roughness: 0.24, metalness: 0.1,
+      map: srgbTex(c, 1), roughness: 0.14, metalness: 0.24,
     })
     cache.set('glass', m)
     return m

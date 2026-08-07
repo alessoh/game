@@ -169,6 +169,55 @@ function suppressorTexture() {
   })
 }
 
+// Picatinny recoil grooves, as MAPS rather than geometry. Real slots are 5.35mm
+// cuts on a 10.2mm pitch: at 1600x900 that is 3-6px on screen, so built as
+// standing ribs they clip to pure white on top and pure black on the front face
+// and the rail turns into an aliased comb of xylophone teeth across the middle
+// of the frame. Baked into an albedo + normal map they mip down to shading
+// detail, which is what a rail is supposed to be at this screen size. Slot depth
+// and width are jittered per tile so the repeat never reads as a perfect comb.
+const RAIL_SLOTS = 5          // slots per texture tile
+const RAIL_PITCH = 0.0102     // metres between slots
+const slotFrac = (i) => 0.44 + (i % 2) * 0.06
+
+function railHeight(ctx, w, h) {
+  ctx.fillStyle = '#9c9c9c'
+  ctx.fillRect(0, 0, w, h)
+  const cell = h / RAIL_SLOTS
+  for (let i = 0; i < RAIL_SLOTS; i++) {
+    const y = i * cell
+    const sw = cell * slotFrac(i)
+    const v = 44 + (i % 3) * 9
+    const g = ctx.createLinearGradient(0, y, 0, y + sw)
+    g.addColorStop(0, '#9c9c9c')
+    g.addColorStop(0.24, `rgb(${v},${v},${v})`)
+    g.addColorStop(0.76, `rgb(${v},${v},${v})`)
+    g.addColorStop(1, '#9c9c9c')
+    ctx.fillStyle = g
+    ctx.fillRect(0, y, w, sw)
+  }
+}
+
+function railTexture() {
+  return makeTex(32, 128, (ctx, w, h) => {
+    ctx.fillStyle = '#4b4e53'
+    ctx.fillRect(0, 0, w, h)
+    const cell = h / RAIL_SLOTS
+    for (let i = 0; i < RAIL_SLOTS; i++) {
+      const sw = cell * slotFrac(i)
+      ctx.fillStyle = `rgba(13,14,16,${0.8 + (i % 3) * 0.05})`
+      ctx.fillRect(0, i * cell, w, sw)
+      // worn rib shoulder catching the key — the one bright accent per slot
+      ctx.fillStyle = 'rgba(196,201,210,0.16)'
+      ctx.fillRect(0, i * cell + sw, w, 1.5)
+    }
+    for (let i = 0; i < 200; i++) { // handling wear on the flats
+      ctx.fillStyle = Math.random() < 0.5 ? 'rgba(150,155,162,0.10)' : 'rgba(0,0,0,0.10)'
+      ctx.fillRect(Math.random() * w, Math.random() * h, 1, 1)
+    }
+  })
+}
+
 // star-shaped muzzle flash sprite (additive; black stays invisible)
 function flashTexture() {
   return makeTex(128, 128, (ctx, w, h) => {
@@ -243,7 +292,12 @@ export function initWeapons(G) {
   const vmRim = new THREE.DirectionalLight('#ffefd0', 0.55)
   vmRim.position.set(0.12, 0.4, -1.0)
   const vmHemi = new THREE.HemisphereLight('#a8bcd8', '#6d5a42', 0.35)
-  G.vmScene.add(vmKey, vmFill, vmRim, vmHemi)
+  // Warm ground bounce from below-left. Without it the receiver's underside and
+  // the magazine fall to literal 0,0,0 — a black void on the hero asset is the
+  // clearest "no IBL" tell there is.
+  const vmBounce = new THREE.DirectionalLight('#c28f57', 0.32)
+  vmBounce.position.set(-0.4, -0.9, 0.3)
+  G.vmScene.add(vmKey, vmFill, vmRim, vmHemi, vmBounce)
 
   // tiny procedural golden-hour equirect -> PMREM environment so the anodized
   // metals actually read (specular metals are near-black without an env map)
@@ -281,7 +335,7 @@ export function initWeapons(G) {
     envTex.colorSpace = THREE.SRGBColorSpace
     const pmrem = new THREE.PMREMGenerator(G.renderer)
     G.vmScene.environment = pmrem.fromEquirectangular(envTex).texture
-    G.vmScene.environmentIntensity = 1.2
+    G.vmScene.environmentIntensity = 1.45
     pmrem.dispose()
     envTex.dispose()
   }
@@ -326,6 +380,24 @@ export function initWeapons(G) {
     color: '#ffffff', map: suppressorTexture(),
     roughness: 0.52, metalness: 0.8, roughnessMap: scratch,
   })
+  // Rail: own bucket so the slot maps can be tiled along the rail axis.
+  // cboxG side-wall UVs are (x|y, 1-z) * 6, so v runs 6 units per metre; a
+  // repeat of 1/(6 * RAIL_SLOTS * RAIL_PITCH) lands one slot every RAIL_PITCH
+  // metres whatever length the rail body is.
+  const mRail = (() => {
+    const rep = 1 / (6 * RAIL_SLOTS * RAIL_PITCH)
+    const c = railTexture()
+    c.colorSpace = THREE.SRGBColorSpace
+    c.repeat.set(1, rep)
+    c.anisotropy = Math.min(8, G.renderer.capabilities.getMaxAnisotropy())
+    const n = normalTex(128, railHeight, 1.1)
+    n.repeat.set(1, rep)
+    n.anisotropy = c.anisotropy
+    return new THREE.MeshStandardMaterial({
+      map: c, normalMap: n, normalScale: new THREE.Vector2(0.55, 0.55),
+      roughness: 0.55, metalness: 0.62, roughnessMap: scratch,
+    })
+  })()
   // glove splits in two: rough fabric back / knuckle pads, and a darker
   // low-roughness synthetic palm + fingertips, so the hand has internal contrast
   const mGlove = new THREE.MeshStandardMaterial({
@@ -341,17 +413,19 @@ export function initWeapons(G) {
     normalMap: weaveN, normalScale: new THREE.Vector2(0.6, 0.6),
   })
   const mBrass = new THREE.MeshStandardMaterial({ color: '#c9a24b', metalness: 1, roughness: 0.35 })
-  // coated glass: strong env reflection is what makes a lens read as glass
-  // instead of a painted disc, so opacity has to carry a real specular sheen
+  // Coated glass: the env reflection is what makes a lens read as glass instead
+  // of a painted disc. Dialled back from 2.4 though — at that strength the front
+  // element mirrored the sky into a flat pale disc that read as a sticker rather
+  // than something you look through.
   const mLensF = new THREE.MeshPhysicalMaterial({
-    color: '#7fc3ba', transparent: true, opacity: 0.5, roughness: 0.02,
+    color: '#79b6ae', transparent: true, opacity: 0.4, roughness: 0.02,
     metalness: 0, clearcoat: 1, clearcoatRoughness: 0.03, ior: 1.52,
-    envMapIntensity: 2.4, side: THREE.DoubleSide, depthWrite: false,
+    envMapIntensity: 1.6, side: THREE.DoubleSide, depthWrite: false,
   })
   const mLensR = new THREE.MeshPhysicalMaterial({
-    color: '#a6d8d0', transparent: true, opacity: 0.42, roughness: 0.02,
+    color: '#5d8b85', transparent: true, opacity: 0.44, roughness: 0.02,
     metalness: 0, clearcoat: 1, clearcoatRoughness: 0.03, ior: 1.52,
-    envMapIntensity: 1.8, side: THREE.DoubleSide, depthWrite: false,
+    envMapIntensity: 1.3, side: THREE.DoubleSide, depthWrite: false,
   })
 
   // --- geometry builders (init-time only)
@@ -438,7 +512,7 @@ export function initWeapons(G) {
   const MUZ = new THREE.Vector3(0, 0.02, -0.662)
   const PORT = new THREE.Vector3(0.028, 0.030, -0.045)
 
-  const dark = [], mid = [], light = [], poly = [], polyD = [], sup = []
+  const dark = [], mid = [], light = [], poly = [], polyD = [], sup = [], rail = []
   const gloveR = [], palmR = [], sleeveR = []
 
   // upper receiver
@@ -448,11 +522,11 @@ export function initWeapons(G) {
   // magwell + flared lip
   dark.push(cboxG(0.05, 0.04, 0.062, 0, -0.045, -0.03, 0, 0, 0, 0.0012))
   mid.push(cboxG(0.054, 0.01, 0.066, 0, -0.062, -0.03, 0, 0, 0, 0.001))
-  // Top rail: one continuous chamfered body with shallow recoil grooves cut in
-  // the top. The old build floated 0.008-deep slats 0.75mm above a thin base on
-  // a 0.02 pitch, so the gaps were wider than the slats and you could see the
-  // receiver straight through them — the "row of black dominoes" read.
-  mid.push(cboxG(0.036, 0.011, 0.5, 0, 0.0555, -0.115, 0, 0, 0, 0.0011))
+  // Top rail: ONE continuous chamfered body, slots in the maps (see mRail).
+  // Shortened from 0.5m to 0.385m — the old body ran from past the gas block all
+  // the way back over the charging handle and into the buffer tube, which is not
+  // a place any M4-pattern rifle has rail, and it buried the charging handle.
+  rail.push(cboxG(0.036, 0.011, 0.385, 0, 0.0555, -0.1725, 0, 0, 0, 0.0011))
   // ejection port: recess, open door, brass deflector, forward assist
   dark.push(boxG(0.002, 0.024, 0.055, 0.0225, 0.024, -0.045))
   dark.push(boxG(0.0015, 0.026, 0.056, 0.03, 0.012, -0.045, 0, 0, -1.35))
@@ -511,6 +585,13 @@ export function initWeapons(G) {
   sup.push(cylG(0.019, 0.019, 0.16, 16, 0, 0.02, -0.58, HPI, 0, 0))
   dark.push(cylG(0.0192, 0.0192, 0.012, 16, 0, 0.02, -0.655, HPI, 0, 0))
   light.push(cylG(0.0193, 0.0193, 0.0015, 16, 0, 0.02, -0.6595, HPI, 0, 0))
+  // bore: the end cap was a closed disc, so the muzzle read as a sealed tube
+  {
+    const bore = new THREE.CircleGeometry(0.0066, 16)
+    bore.rotateY(Math.PI)
+    bore.translate(0, 0.02, -0.6615)
+    polyD.push(bore)
+  }
   // angled foregrip + ridges
   polyD.push(boxG(0.022, 0.045, 0.032, 0, -0.048, -0.315, -0.55, 0, 0))
   polyD.push(boxG(0.024, 0.003, 0.034, 0, -0.036, -0.322, -0.55, 0, 0))
@@ -518,7 +599,6 @@ export function initWeapons(G) {
   // red dot sight: riser, beveled hood shell, front hood, turrets
   dark.push(cboxG(0.032, 0.014, 0.062, 0, 0.0685, -0.06, 0, 0, 0, 0.0012))
   dark.push(cboxG(0.041, 0.005, 0.05, 0, SIGHT_H + 0.018, -0.06, 0, 0, 0, 0.0016))   // top
-  dark.push(cboxG(0.041, 0.005, 0.05, 0, SIGHT_H - 0.018, -0.06, 0, 0, 0, 0.0016))   // bottom
   dark.push(cboxG(0.005, 0.041, 0.05, 0.018, SIGHT_H, -0.06, 0, 0, 0, 0.0016))       // right
   dark.push(cboxG(0.005, 0.041, 0.05, -0.018, SIGHT_H, -0.06, 0, 0, 0, 0.0016))      // left
   mid.push(cboxG(0.042, 0.042, 0.006, 0, SIGHT_H, -0.086, 0, 0, 0, 0.0016))          // front hood ring
@@ -535,15 +615,26 @@ export function initWeapons(G) {
     light.push(bez)
   }
 
-  // Picatinny recoil grooves. Real spec is ribs wider than the slots, seated
-  // flush on a continuous rail body — so the top surface stays unbroken and only
-  // the shallow slots read dark. Merged into the mid bucket (no extra draw).
-  for (let i = 0; i < 25; i++) {
-    mid.push(cboxG(0.036, 0.005, 0.0128, 0, 0.0632, -0.36 + i * 0.02, 0, 0, 0, 0.0007))
-  }
-  mid.push(cboxG(0.03, 0.007, 0.09, 0, -0.0065, -0.325, 0, 0, 0, 0.0009))
-  for (let i = 0; i < 4; i++) {
-    mid.push(cboxG(0.03, 0.004, 0.0128, 0, -0.0115, -0.355 + i * 0.02, 0, 0, 0, 0.0006))
+  // bottom accessory rail (same treatment — no proud ribs anywhere)
+  rail.push(cboxG(0.03, 0.007, 0.09, 0, -0.0065, -0.325, 0, 0, 0, 0.0009))
+
+  // Optic interior: hood floor + inner shroud tube, in their own matte near-black
+  // material. The hood was a hollow five-sided box of the same semi-metallic
+  // #33363a as the receiver, and the hip camera sits above the optic axis and
+  // looks down INTO it — so the lit top face of the floor plate blew out into a
+  // cream shelf across the bottom 40% of the sight window. The floor also drops
+  // 3mm further out of the sight cone, and the shroud gives the housing real
+  // tube shadow around the glass the way an optic body does.
+  {
+    const tube = new THREE.CylinderGeometry(0.0152, 0.0152, 0.055, 20, 1, true)
+    tube.rotateX(HPI)
+    tube.translate(0, SIGHT_H, -0.06)
+    const floor = cboxG(0.041, 0.005, 0.05, 0, SIGHT_H - 0.021, -0.06, 0, 0, 0, 0.0016)
+    const m = new THREE.Mesh(mergeGeometries([tube, floor]), new THREE.MeshStandardMaterial({
+      color: '#0b0c0e', roughness: 0.96, metalness: 0.02, side: THREE.DoubleSide,
+    }))
+    tube.dispose(); floor.dispose()
+    gun.add(m)
   }
 
   // optic glass: two tinted discs + collimated emissive dot at lens center
@@ -608,8 +699,10 @@ export function initWeapons(G) {
   palmR.push(capG(0.013, -0.046, 0.094, -0.006, -0.05, 0.086, 0.0075)) // thumb
   palmR.push(sphG(0.0068, -0.006, -0.05, 0.086))
   // Forearm: 2.2cm radius, not 3cm. At 3cm the sleeve capsule was a featureless
-  // pale tube wide enough to hide the whole lower receiver and magazine.
-  sleeveR.push(capG(0.031, -0.12, 0.144, 0.078, -0.192, 0.268, 0.0215))
+  // pale tube wide enough to hide the whole lower receiver and magazine. Runs
+  // well past the bottom of the frustum so it exits frame instead of ending in a
+  // capsule stub floating in the lower-left corner.
+  sleeveR.push(capG(0.031, -0.12, 0.144, 0.104, -0.26, 0.34, 0.0225))
   palmR.push(capG(0.027, -0.104, 0.12, 0.032, -0.122, 0.14, 0.019))    // cuff band
   bake(gloveR, mGlove, gun)
   bake(palmR, mPalm, gun)
@@ -658,7 +751,7 @@ export function initWeapons(G) {
     // slimmer forearm, and a dark cuff band at the glove-to-sleeve boundary so
     // the limb has a readable joint instead of running on as one bare tube
     palm.push(capG(-0.0245, -0.066, -0.292, -0.029, -0.082, -0.278, 0.019))
-    sleeve.push(capG(-0.028, -0.084, -0.276, -0.064, -0.205, -0.128, 0.0215))
+    sleeve.push(capG(-0.028, -0.084, -0.276, -0.092, -0.30, -0.03, 0.0225))
     const gm = bake(glove, mGlove, handL)
     const pm = bake(palm, mPalm, handL)
     const sm = bake(sleeve, mSleeve, handL)
@@ -674,6 +767,7 @@ export function initWeapons(G) {
   bake(poly, mPoly, gun)
   bake(polyD, mPolyD, gun)
   bake(sup, mSup, gun)
+  bake(rail, mRail, gun)
 
   // ================= muzzle flash =================
   const flashMat = new THREE.MeshBasicMaterial({
@@ -738,16 +832,20 @@ export function initWeapons(G) {
   let smokeAlt = 0
 
   // ================= poses & animation state =================
-  // HIP depth matters: the stock butt sits at gun-local z=+0.344, so the rig
-  // must sit far enough forward that the receiver rear/stock stays outside the
-  // bottom-right frustum corner instead of looming at the near plane (the
-  // "giant ridged block" bug). Pushed from -0.44 to -0.50 and pulled left from
-  // 0.145 to 0.115: that flattens the corner-to-corner foreshortening wedge,
-  // gives the world back the right third of frame, and brings the magwell and
-  // magazine inboard where they actually read. CoD hip framing, roughly.
-  const HIP = { pos: new THREE.Vector3(0.115, -0.168, -0.50), rot: new THREE.Euler(0, 0.05, 0.015) }
+  // HIP framing is set by two hard requirements, and they pull against each
+  // other: the optic has to sit BELOW the horizon (it must never compete with
+  // the target zone) while the grip hand and magwell have to be ON SCREEN (a
+  // first-person rifle with no visible hands reads as a floating prop).
+  // The rear of the weapon is much closer to the camera than the optic, so it
+  // magnifies faster: at 0.50m standoff the grip hand fell 3cm below the bottom
+  // of the frustum while the optic sat at the horizon, and the rifle covered
+  // ~20% of the screen. Pushing to 0.60m compresses that depth ratio (0.50/0.60
+  // linear, ~14% of screen area, near CoD's 12-15%), the small muzzle-down pitch
+  // lifts the rear another centimetre, and the hand, magwell and magazine now
+  // land in the bottom sixth of frame with the optic top at ~60% height.
+  const HIP = { pos: new THREE.Vector3(0.118, -0.174, -0.60), rot: new THREE.Euler(-0.06, 0.06, 0.02) }
   const ADS = { pos: new THREE.Vector3(0, -SIGHT_H, -0.26), rot: new THREE.Euler(0, 0, 0) }
-  const SPRINT = { pos: new THREE.Vector3(0.09, -0.19, -0.36), rot: new THREE.Euler(-0.32, 0.55, 0.2) }
+  const SPRINT = { pos: new THREE.Vector3(0.1, -0.2, -0.46), rot: new THREE.Euler(-0.32, 0.55, 0.2) }
   rig.position.copy(HIP.pos)
   rig.rotation.copy(HIP.rot)
 
