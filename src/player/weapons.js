@@ -1,5 +1,5 @@
 import * as THREE from 'three'
-import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js'
+import { mergeGeometries, mergeVertices } from 'three/addons/utils/BufferGeometryUtils.js'
 import { damp, lerp, randRange, clamp } from '../core/utils.js'
 
 // Weapon system: M4-class rifle viewmodel (in G.vmScene), gloved hands,
@@ -30,6 +30,83 @@ function grainTexture() {
     }
     ctx.putImageData(img, 0, 0)
   })
+}
+
+// height-field canvas -> tangent-space normal map (Sobel). Cloth and glove
+// relief has to come from a normal map: a bump map on a 2cm-radius capsule is
+// optically zero, which is what turned the forearm into a featureless tube.
+function normalTex(size, drawHeight, strength = 2.4) {
+  const c = document.createElement('canvas')
+  c.width = c.height = size
+  const ctx = c.getContext('2d')
+  drawHeight(ctx, size, size)
+  const src = ctx.getImageData(0, 0, size, size).data
+  const out = ctx.createImageData(size, size)
+  const at = (x, y) =>
+    src[((((y % size) + size) % size) * size + (((x % size) + size) % size)) * 4] / 255
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      const dx = (at(x + 1, y) - at(x - 1, y)) * strength
+      const dy = (at(x, y + 1) - at(x, y - 1)) * strength
+      const l = Math.hypot(dx, dy, 1)
+      const i = (y * size + x) * 4
+      out.data[i] = (-dx / l * 0.5 + 0.5) * 255
+      out.data[i + 1] = (dy / l * 0.5 + 0.5) * 255
+      out.data[i + 2] = (1 / l * 0.5 + 0.5) * 255
+      out.data[i + 3] = 255
+    }
+  }
+  ctx.putImageData(out, 0, 0)
+  const t = new THREE.CanvasTexture(c)
+  t.wrapS = t.wrapT = THREE.RepeatWrapping
+  return t
+}
+
+// ripstop: fine warp/weft threads with the coarser reinforcement grid on top
+function weaveHeight(ctx, w, h) {
+  ctx.fillStyle = '#808080'
+  ctx.fillRect(0, 0, w, h)
+  for (let y = 0; y < h; y += 4) {
+    ctx.fillStyle = 'rgba(255,255,255,0.45)'
+    ctx.fillRect(0, y, w, 2)
+  }
+  for (let x = 0; x < w; x += 4) {
+    ctx.fillStyle = 'rgba(0,0,0,0.30)'
+    ctx.fillRect(x, 0, 2, h)
+  }
+  for (let y = 0; y < h; y += 24) {
+    ctx.fillStyle = 'rgba(255,255,255,0.8)'
+    ctx.fillRect(0, y, w, 3)
+  }
+  for (let x = 0; x < w; x += 24) {
+    ctx.fillStyle = 'rgba(255,255,255,0.8)'
+    ctx.fillRect(x, 0, 3, h)
+  }
+}
+
+// glove: raised knuckle-pad panels + stitched seam lines
+function gloveHeight(ctx, w, h) {
+  ctx.fillStyle = '#6e6e6e'
+  ctx.fillRect(0, 0, w, h)
+  for (let i = 0; i < 5; i++) {
+    const x = 10 + i * 25, y = 30
+    const g = ctx.createRadialGradient(x + 9, y + 9, 1, x + 9, y + 9, 14)
+    g.addColorStop(0, 'rgba(255,255,255,0.9)')
+    g.addColorStop(1, 'rgba(255,255,255,0)')
+    ctx.fillStyle = g
+    ctx.fillRect(x - 5, y - 5, 28, 28)
+  }
+  ctx.strokeStyle = 'rgba(24,24,24,0.9)'
+  ctx.lineWidth = 2
+  ctx.setLineDash([3, 4])
+  for (const y of [16, 62, 98]) {
+    ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke()
+  }
+  ctx.setLineDash([])
+  for (let i = 0; i < 900; i++) {
+    ctx.fillStyle = Math.random() < 0.5 ? 'rgba(255,255,255,0.07)' : 'rgba(0,0,0,0.07)'
+    ctx.fillRect(Math.random() * w, Math.random() * h, 1, 1)
+  }
 }
 
 // roughness map: base wear blotches + thin polished scratch streaks
@@ -157,19 +234,21 @@ export function initWeapons(G) {
 
   // --- viewmodel lighting: warm sun key (sun sits front-right in the sky),
   //     cool sky fill from the left, subtle warm rim from behind the barrel.
-  const vmKey = new THREE.DirectionalLight('#ffd9a4', 2.5)
+  // Key stays well under 1.5: at 2.5 the diffuse cloth clipped to white while
+  // the metals stayed black — a ~10-stop viewmodel. Form comes from the IBL.
+  const vmKey = new THREE.DirectionalLight('#ffd9a4', 1.25)
   vmKey.position.set(0.6, 0.85, -0.35)
-  const vmFill = new THREE.DirectionalLight('#8fa9cc', 0.55)
+  const vmFill = new THREE.DirectionalLight('#8fa9cc', 0.4)
   vmFill.position.set(-0.7, 0.25, 0.55)
-  const vmRim = new THREE.DirectionalLight('#ffefd0', 0.65)
+  const vmRim = new THREE.DirectionalLight('#ffefd0', 0.55)
   vmRim.position.set(0.12, 0.4, -1.0)
-  const vmHemi = new THREE.HemisphereLight('#a8bcd8', '#6d5a42', 0.5)
+  const vmHemi = new THREE.HemisphereLight('#a8bcd8', '#6d5a42', 0.35)
   G.vmScene.add(vmKey, vmFill, vmRim, vmHemi)
 
   // tiny procedural golden-hour equirect -> PMREM environment so the anodized
   // metals actually read (specular metals are near-black without an env map)
   {
-    const envTex = makeTex(128, 64, (ctx, w, h) => {
+    const envTex = makeTex(512, 256, (ctx, w, h) => {
       const sky = ctx.createLinearGradient(0, 0, 0, h * 0.55)
       sky.addColorStop(0, '#7f9cc4')
       sky.addColorStop(0.7, '#e8b06a')
@@ -181,20 +260,28 @@ export function initWeapons(G) {
       gnd.addColorStop(1, '#40311f')
       ctx.fillStyle = gnd
       ctx.fillRect(0, h * 0.55, w, h * 0.45)
-      const sun = ctx.createRadialGradient(w * 0.68, h * 0.45, 1, w * 0.68, h * 0.45, 10)
+      // bright horizon band: what a real anodized receiver actually reflects
+      const hz = ctx.createLinearGradient(0, h * 0.47, 0, h * 0.6)
+      hz.addColorStop(0, 'rgba(255,214,150,0)')
+      hz.addColorStop(0.5, 'rgba(255,226,176,0.85)')
+      hz.addColorStop(1, 'rgba(255,200,130,0)')
+      ctx.fillStyle = hz
+      ctx.fillRect(0, h * 0.47, w, h * 0.13)
+      const sr = w * 0.08
+      const sun = ctx.createRadialGradient(w * 0.68, h * 0.45, 1, w * 0.68, h * 0.45, sr)
       sun.addColorStop(0, 'rgba(255,244,214,1)')
       sun.addColorStop(0.4, 'rgba(255,210,130,0.75)')
       sun.addColorStop(1, 'rgba(255,190,110,0)')
       ctx.fillStyle = sun
       ctx.beginPath()
-      ctx.arc(w * 0.68, h * 0.45, 10, 0, Math.PI * 2)
+      ctx.arc(w * 0.68, h * 0.45, sr, 0, Math.PI * 2)
       ctx.fill()
     })
     envTex.mapping = THREE.EquirectangularReflectionMapping
     envTex.colorSpace = THREE.SRGBColorSpace
     const pmrem = new THREE.PMREMGenerator(G.renderer)
     G.vmScene.environment = pmrem.fromEquirectangular(envTex).texture
-    G.vmScene.environmentIntensity = 0.55
+    G.vmScene.environmentIntensity = 1.2
     pmrem.dispose()
     envTex.dispose()
   }
@@ -206,15 +293,22 @@ export function initWeapons(G) {
   const grain2 = grain.clone()
   grain2.repeat.set(3, 3)
 
+  const weaveN = normalTex(128, weaveHeight, 2.2)
+  weaveN.repeat.set(5, 5)
+  const gloveN = normalTex(128, gloveHeight, 2.0)
+  gloveN.repeat.set(2, 2)
+
+  // Anodized aluminium is not a mirror. metalness ~0.55 + a lifted albedo keeps
+  // the receiver reading as shadowed metal instead of collapsing to black.
   const mDark = new THREE.MeshStandardMaterial({
-    color: '#212326', roughness: 0.5, metalness: 0.82,
+    color: '#33363a', roughness: 0.46, metalness: 0.55,
     roughnessMap: scratch, bumpMap: grain, bumpScale: 0.0002,
   })
   const mMid = new THREE.MeshStandardMaterial({
-    color: '#2e3134', roughness: 0.42, metalness: 0.85, roughnessMap: scratch,
+    color: '#3b3f44', roughness: 0.4, metalness: 0.62, roughnessMap: scratch,
   })
   const mLight = new THREE.MeshStandardMaterial({
-    color: '#878c92', roughness: 0.34, metalness: 0.95, roughnessMap: scratch,
+    color: '#8d939a', roughness: 0.3, metalness: 0.88, roughnessMap: scratch,
   })
   const mPoly = new THREE.MeshStandardMaterial({
     color: '#34373a', roughness: 0.88, metalness: 0.04,
@@ -232,24 +326,32 @@ export function initWeapons(G) {
     color: '#ffffff', map: suppressorTexture(),
     roughness: 0.52, metalness: 0.8, roughnessMap: scratch,
   })
+  // glove splits in two: rough fabric back / knuckle pads, and a darker
+  // low-roughness synthetic palm + fingertips, so the hand has internal contrast
   const mGlove = new THREE.MeshStandardMaterial({
-    color: '#565843', roughness: 0.94, metalness: 0,
-    bumpMap: grain2, bumpScale: 0.001,
+    color: '#4c4e3b', roughness: 0.92, metalness: 0,
+    normalMap: gloveN, normalScale: new THREE.Vector2(0.85, 0.85),
+  })
+  const mPalm = new THREE.MeshStandardMaterial({
+    color: '#2c2b26', roughness: 0.55, metalness: 0.06,
+    normalMap: gloveN, normalScale: new THREE.Vector2(0.5, 0.5),
   })
   const mSleeve = new THREE.MeshStandardMaterial({
-    color: '#a8905f', roughness: 0.97, metalness: 0,
-    bumpMap: grain2, bumpScale: 0.0012,
+    color: '#6b5c3c', roughness: 0.95, metalness: 0,
+    normalMap: weaveN, normalScale: new THREE.Vector2(0.6, 0.6),
   })
   const mBrass = new THREE.MeshStandardMaterial({ color: '#c9a24b', metalness: 1, roughness: 0.35 })
+  // coated glass: strong env reflection is what makes a lens read as glass
+  // instead of a painted disc, so opacity has to carry a real specular sheen
   const mLensF = new THREE.MeshPhysicalMaterial({
-    color: '#9fd8cf', transparent: true, opacity: 0.28, roughness: 0.04,
-    metalness: 0, clearcoat: 1, clearcoatRoughness: 0.05,
-    side: THREE.DoubleSide, depthWrite: false,
+    color: '#7fc3ba', transparent: true, opacity: 0.5, roughness: 0.02,
+    metalness: 0, clearcoat: 1, clearcoatRoughness: 0.03, ior: 1.52,
+    envMapIntensity: 2.4, side: THREE.DoubleSide, depthWrite: false,
   })
   const mLensR = new THREE.MeshPhysicalMaterial({
-    color: '#b8e2da', transparent: true, opacity: 0.18, roughness: 0.04,
-    metalness: 0, clearcoat: 1, clearcoatRoughness: 0.05,
-    side: THREE.DoubleSide, depthWrite: false,
+    color: '#a6d8d0', transparent: true, opacity: 0.42, roughness: 0.02,
+    metalness: 0, clearcoat: 1, clearcoatRoughness: 0.03, ior: 1.52,
+    envMapIntensity: 1.8, side: THREE.DoubleSide, depthWrite: false,
   })
 
   // --- geometry builders (init-time only)
@@ -257,6 +359,41 @@ export function initWeapons(G) {
   const bv = new THREE.Vector3()
   function boxG(w, h, d, x, y, z, rx = 0, ry = 0, rz = 0) {
     const g = new THREE.BoxGeometry(w, h, d)
+    if (ry) g.rotateY(ry)
+    if (rx) g.rotateX(rx)
+    if (rz) g.rotateZ(rz)
+    g.translate(x, y, z)
+    return g
+  }
+  // Chamfered box. Production weapon art bevels every machined edge 0.3-1mm so
+  // the edge catches a soft rolling highlight; a raw BoxGeometry corner reads as
+  // an aliased hairline and is the fastest "blockout" tell there is. Built as a
+  // chamfered-rect extrusion, re-indexed so it merges with the box/cyl buckets.
+  function cboxG(w, h, d, x, y, z, rx = 0, ry = 0, rz = 0, bev = 0.0009) {
+    // ExtrudeGeometry's bevel grows outward from the shape, so pre-shrink the
+    // profile by the chamfer to land on the requested outer dimensions.
+    const b = Math.min(bev, w * 0.2, h * 0.2, d * 0.2)
+    const hw = w / 2 - b, hh = h / 2 - b
+    const s = new THREE.Shape()
+    s.moveTo(-hw + b, -hh)
+    s.lineTo(hw - b, -hh)
+    s.quadraticCurveTo(hw, -hh, hw, -hh + b)
+    s.lineTo(hw, hh - b)
+    s.quadraticCurveTo(hw, hh, hw - b, hh)
+    s.lineTo(-hw + b, hh)
+    s.quadraticCurveTo(-hw, hh, -hw, hh - b)
+    s.lineTo(-hw, -hh + b)
+    s.quadraticCurveTo(-hw, -hh, -hw + b, -hh)
+    let g = new THREE.ExtrudeGeometry(s, {
+      depth: d - 2 * b, bevelEnabled: true, bevelThickness: b, bevelSize: b,
+      bevelSegments: 1, curveSegments: 1, steps: 1,
+    })
+    g.translate(0, 0, -(d / 2 - b))
+    // ExtrudeGeometry emits world-unit UVs; rescale to the same texel density
+    // the box parts use so the shared scratch/grain maps still read.
+    const uv = g.attributes.uv
+    for (let i = 0; i < uv.count; i++) uv.setXY(i, uv.getX(i) * 6, uv.getY(i) * 6)
+    g = mergeVertices(g)
     if (ry) g.rotateY(ry)
     if (rx) g.rotateX(rx)
     if (rz) g.rotateZ(rz)
@@ -302,17 +439,20 @@ export function initWeapons(G) {
   const PORT = new THREE.Vector3(0.028, 0.030, -0.045)
 
   const dark = [], mid = [], light = [], poly = [], polyD = [], sup = []
-  const gloveR = [], sleeveR = []
+  const gloveR = [], palmR = [], sleeveR = []
 
   // upper receiver
-  dark.push(boxG(0.046, 0.052, 0.31, 0, 0.024, -0.01))
+  dark.push(cboxG(0.046, 0.052, 0.31, 0, 0.024, -0.01, 0, 0, 0, 0.0014))
   // lower receiver
-  dark.push(boxG(0.044, 0.048, 0.185, 0, -0.019, 0.04))
+  dark.push(cboxG(0.044, 0.048, 0.185, 0, -0.019, 0.04, 0, 0, 0, 0.0014))
   // magwell + flared lip
-  dark.push(boxG(0.05, 0.04, 0.062, 0, -0.045, -0.03))
-  mid.push(boxG(0.054, 0.01, 0.066, 0, -0.062, -0.03))
-  // top rail base (receiver through handguard)
-  mid.push(boxG(0.036, 0.007, 0.5, 0, 0.0535, -0.115))
+  dark.push(cboxG(0.05, 0.04, 0.062, 0, -0.045, -0.03, 0, 0, 0, 0.0012))
+  mid.push(cboxG(0.054, 0.01, 0.066, 0, -0.062, -0.03, 0, 0, 0, 0.001))
+  // Top rail: one continuous chamfered body with shallow recoil grooves cut in
+  // the top. The old build floated 0.008-deep slats 0.75mm above a thin base on
+  // a 0.02 pitch, so the gaps were wider than the slats and you could see the
+  // receiver straight through them — the "row of black dominoes" read.
+  mid.push(cboxG(0.036, 0.011, 0.5, 0, 0.0555, -0.115, 0, 0, 0, 0.0011))
   // ejection port: recess, open door, brass deflector, forward assist
   dark.push(boxG(0.002, 0.024, 0.055, 0.0225, 0.024, -0.045))
   dark.push(boxG(0.0015, 0.026, 0.056, 0.03, 0.012, -0.045, 0, 0, -1.35))
@@ -332,17 +472,17 @@ export function initWeapons(G) {
   dark.push(boxG(0.007, 0.014, 0.004, 0, -0.046, 0.022))
   light.push(boxG(0.005, 0.02, 0.006, 0, -0.04, 0.047, 0.25, 0, 0))
   // pistol grip: raked body + backstrap curve + base plug
-  poly.push(boxG(0.03, 0.092, 0.04, 0, -0.084, 0.094, -0.42, 0, 0))
+  poly.push(cboxG(0.03, 0.092, 0.04, 0, -0.084, 0.094, -0.42, 0, 0, 0.0022))
   poly.push(capG(0, -0.045, 0.093, 0, -0.125, 0.13, 0.012))
-  polyD.push(boxG(0.028, 0.006, 0.038, 0, -0.128, 0.112, -0.42, 0, 0))
+  polyD.push(cboxG(0.028, 0.006, 0.038, 0, -0.128, 0.112, -0.42, 0, 0, 0.001))
   // buffer tube + castle nut + collapsible stock: slim CTR-style body with a
   // sloped underside wedge, cheek riser over the tube, butt pad, release lever
   mid.push(cylG(0.0145, 0.0145, 0.15, 12, 0, 0.018, 0.2, HPI, 0, 0))
   dark.push(cylG(0.017, 0.017, 0.008, 12, 0, 0.018, 0.132, HPI, 0, 0))
-  poly.push(boxG(0.034, 0.044, 0.095, 0, 0.002, 0.288))
-  poly.push(boxG(0.03, 0.034, 0.045, 0, -0.021, 0.312, -0.42, 0, 0))   // sloped toe
-  poly.push(boxG(0.028, 0.014, 0.07, 0, 0.031, 0.29))                  // cheek riser
-  polyD.push(boxG(0.038, 0.062, 0.011, 0, -0.006, 0.338, 0.06, 0, 0))  // butt pad
+  poly.push(cboxG(0.034, 0.044, 0.095, 0, 0.002, 0.288, 0, 0, 0, 0.0022))
+  poly.push(cboxG(0.03, 0.034, 0.045, 0, -0.021, 0.312, -0.42, 0, 0, 0.002))  // sloped toe
+  poly.push(cboxG(0.028, 0.014, 0.07, 0, 0.031, 0.29, 0, 0, 0, 0.0018))       // cheek riser
+  polyD.push(cboxG(0.038, 0.062, 0.011, 0, -0.006, 0.338, 0.06, 0, 0, 0.0022)) // butt pad
   polyD.push(boxG(0.02, 0.009, 0.028, 0, -0.024, 0.272))               // release lever
   // sling swivel loop on left of stock
   const sling = new THREE.TorusGeometry(0.0075, 0.0018, 6, 12)
@@ -375,42 +515,36 @@ export function initWeapons(G) {
   polyD.push(boxG(0.022, 0.045, 0.032, 0, -0.048, -0.315, -0.55, 0, 0))
   polyD.push(boxG(0.024, 0.003, 0.034, 0, -0.036, -0.322, -0.55, 0, 0))
   polyD.push(boxG(0.024, 0.003, 0.034, 0, -0.052, -0.312, -0.55, 0, 0))
-  // red dot sight: riser, housing frame, front hood, turrets
-  dark.push(boxG(0.032, 0.014, 0.062, 0, 0.0685, -0.06))
-  dark.push(boxG(0.036, 0.004, 0.05, 0, SIGHT_H + 0.016, -0.06))   // top
-  dark.push(boxG(0.036, 0.004, 0.05, 0, SIGHT_H - 0.016, -0.06))   // bottom
-  dark.push(boxG(0.004, 0.036, 0.05, 0.016, SIGHT_H, -0.06))       // right
-  dark.push(boxG(0.004, 0.036, 0.05, -0.016, SIGHT_H, -0.06))      // left
-  mid.push(boxG(0.038, 0.038, 0.006, 0, SIGHT_H, -0.086))          // front hood ring
-  mid.push(cylG(0.006, 0.006, 0.008, 10, 0, SIGHT_H + 0.022, -0.06))            // top turret
-  mid.push(cylG(0.006, 0.006, 0.008, 10, 0.022, SIGHT_H, -0.06, 0, 0, HPI))     // side turret
-  // edge-worn highlight strips (lighter metal on handled edges)
-  light.push(boxG(0.0015, 0.0015, 0.48, 0.018, 0.057, -0.115))
-  light.push(boxG(0.0015, 0.0015, 0.48, -0.018, 0.057, -0.115))
-  light.push(boxG(0.05, 0.0015, 0.0015, 0, -0.0615, -0.062))
-  light.push(boxG(0.048, 0.0012, 0.0012, 0, 0.0558, 0.1345))
-  light.push(boxG(0.0015, 0.06, 0.0015, 0.019, -0.006, 0.344))
-  light.push(boxG(0.0015, 0.06, 0.0015, -0.019, -0.006, 0.344))
-  light.push(boxG(0.0012, 0.0012, 0.054, 0.0235, 0.011, -0.045))
-
-  // picatinny rail slats: one instanced mesh (top run + short bottom run)
-  const slatGeo = new THREE.BoxGeometry(0.038, 0.0055, 0.008)
-  const topSlats = 25, botSlats = 4
-  const slats = new THREE.InstancedMesh(slatGeo, mMid, topSlats + botSlats)
+  // red dot sight: riser, beveled hood shell, front hood, turrets
+  dark.push(cboxG(0.032, 0.014, 0.062, 0, 0.0685, -0.06, 0, 0, 0, 0.0012))
+  dark.push(cboxG(0.041, 0.005, 0.05, 0, SIGHT_H + 0.018, -0.06, 0, 0, 0, 0.0016))   // top
+  dark.push(cboxG(0.041, 0.005, 0.05, 0, SIGHT_H - 0.018, -0.06, 0, 0, 0, 0.0016))   // bottom
+  dark.push(cboxG(0.005, 0.041, 0.05, 0.018, SIGHT_H, -0.06, 0, 0, 0, 0.0016))       // right
+  dark.push(cboxG(0.005, 0.041, 0.05, -0.018, SIGHT_H, -0.06, 0, 0, 0, 0.0016))      // left
+  mid.push(cboxG(0.042, 0.042, 0.006, 0, SIGHT_H, -0.086, 0, 0, 0, 0.0016))          // front hood ring
+  // turrets: short, capped and knurled — the old 8mm side stub read as a lever
+  mid.push(cylG(0.006, 0.006, 0.006, 10, 0, SIGHT_H + 0.0225, -0.06))
+  light.push(cylG(0.0068, 0.0068, 0.0016, 12, 0, SIGHT_H + 0.0263, -0.06))
+  mid.push(cylG(0.006, 0.006, 0.006, 10, 0.0225, SIGHT_H, -0.06, 0, 0, HPI))
+  light.push(cylG(0.0068, 0.0068, 0.0016, 12, 0.0263, SIGHT_H, -0.06, 0, 0, HPI))
+  // bright bezel ring at the front glass edge — sells lens depth
   {
-    const m4 = new THREE.Matrix4()
-    for (let i = 0; i < topSlats; i++) {
-      m4.setPosition(0, 0.0605, -0.36 + i * 0.02)
-      slats.setMatrixAt(i, m4)
-    }
-    for (let i = 0; i < botSlats; i++) {
-      m4.setPosition(0, -0.0095, -0.355 + i * 0.02)
-      slats.setMatrixAt(topSlats + i, m4)
-    }
-    slats.instanceMatrix.needsUpdate = true
+    const bez = new THREE.TorusGeometry(0.0143, 0.001, 6, 20)
+    bez.rotateX(0.14)
+    bez.translate(0, SIGHT_H, -0.0842)
+    light.push(bez)
   }
-  slats.frustumCulled = false
-  gun.add(slats)
+
+  // Picatinny recoil grooves. Real spec is ribs wider than the slots, seated
+  // flush on a continuous rail body — so the top surface stays unbroken and only
+  // the shallow slots read dark. Merged into the mid bucket (no extra draw).
+  for (let i = 0; i < 25; i++) {
+    mid.push(cboxG(0.036, 0.005, 0.0128, 0, 0.0632, -0.36 + i * 0.02, 0, 0, 0, 0.0007))
+  }
+  mid.push(cboxG(0.03, 0.007, 0.09, 0, -0.0065, -0.325, 0, 0, 0, 0.0009))
+  for (let i = 0; i < 4; i++) {
+    mid.push(cboxG(0.03, 0.004, 0.0128, 0, -0.0115, -0.355 + i * 0.02, 0, 0, 0, 0.0006))
+  }
 
   // optic glass: two tinted discs + collimated emissive dot at lens center
   const lensF = new THREE.Mesh(new THREE.CircleGeometry(0.0145, 24), mLensF)
@@ -422,8 +556,10 @@ export function initWeapons(G) {
     transparent: true, blending: THREE.AdditiveBlending,
     depthWrite: false, toneMapped: false,
   })
-  dotMat.color.setRGB(2.6, 0.28, 0.2)
-  const dot = new THREE.Mesh(new THREE.CircleGeometry(0.0021, 12), dotMat)
+  // 2-MOA dot: small and heavily saturated. The old 0.0021 radius at
+  // (2.6,0.28,0.2) additive over a bright lens desaturated to a fat pink sticker.
+  dotMat.color.setRGB(4.0, 0.1, 0.06)
+  const dot = new THREE.Mesh(new THREE.CircleGeometry(0.0009, 12), dotMat)
   dot.position.set(0, SIGHT_H, -0.06) // exactly screen-center at full ADS
   gun.add(lensF, lensR, dot)
 
@@ -454,7 +590,8 @@ export function initWeapons(G) {
   }
 
   // ---- right hand (gloved, on grip) — static; trigger finger separate
-  gloveR.push(capG(0.018, -0.05, 0.08, 0.021, -0.098, 0.102, 0.0165))   // palm
+  // fabric back + knuckle pads in mGlove, gripping surfaces in the darker mPalm
+  palmR.push(capG(0.018, -0.05, 0.08, 0.021, -0.098, 0.102, 0.0165))    // palm
   gloveR.push(capG(0.024, -0.06, 0.088, 0.027, -0.1, 0.112, 0.0135))    // back of hand
   gloveR.push(capG(0.026, -0.106, 0.118, 0.03, -0.118, 0.135, 0.014))   // wrist
   const rFingers = [
@@ -463,16 +600,19 @@ export function initWeapons(G) {
     [0.02, -0.089, 0.081, 0.005, -0.085, 0.067, -0.01, -0.089, 0.075, 0.0058, 0.005],
   ]
   for (const [kx, ky, kz, mx, my, mz, tx, ty, tz, r1, r2] of rFingers) {
-    gloveR.push(capG(kx, ky, kz, mx, my, mz, r1))
-    gloveR.push(capG(mx, my, mz, tx, ty, tz, r2))
-    gloveR.push(sphG(0.0072, kx, ky, kz))
-    gloveR.push(sphG(0.006, mx, my, mz))
+    palmR.push(capG(kx, ky, kz, mx, my, mz, r1))
+    palmR.push(capG(mx, my, mz, tx, ty, tz, r2))
+    gloveR.push(sphG(0.0072, kx, ky, kz))     // knuckle pads stay fabric
+    palmR.push(sphG(0.006, mx, my, mz))
   }
-  gloveR.push(capG(0.013, -0.046, 0.094, -0.006, -0.05, 0.086, 0.0075)) // thumb
-  gloveR.push(sphG(0.0068, -0.006, -0.05, 0.086))
-  sleeveR.push(capG(0.028, -0.112, 0.13, 0.075, -0.185, 0.26, 0.03))
-  sleeveR.push(capG(0.03, -0.12, 0.145, 0.04, -0.135, 0.175, 0.0325))   // cuff bulge
+  palmR.push(capG(0.013, -0.046, 0.094, -0.006, -0.05, 0.086, 0.0075)) // thumb
+  palmR.push(sphG(0.0068, -0.006, -0.05, 0.086))
+  // Forearm: 2.2cm radius, not 3cm. At 3cm the sleeve capsule was a featureless
+  // pale tube wide enough to hide the whole lower receiver and magazine.
+  sleeveR.push(capG(0.031, -0.12, 0.144, 0.078, -0.192, 0.268, 0.0215))
+  palmR.push(capG(0.027, -0.104, 0.12, 0.032, -0.122, 0.14, 0.019))    // cuff band
   bake(gloveR, mGlove, gun)
+  bake(palmR, mPalm, gun)
   bake(sleeveR, mSleeve, gun)
 
   // trigger finger: own pivot so it pulls on fire
@@ -496,7 +636,7 @@ export function initWeapons(G) {
   handL.position.copy(HANDL_PIVOT)
   gun.add(handL)
   {
-    const glove = [], sleeve = []
+    const glove = [], palm = [], sleeve = []
     glove.push(capG(-0.019, -0.028, -0.318, -0.021, -0.06, -0.3, 0.016))
     glove.push(capG(-0.025, -0.03, -0.312, -0.026, -0.056, -0.298, 0.013))
     glove.push(capG(-0.024, -0.062, -0.296, -0.028, -0.078, -0.282, 0.0135))
@@ -507,19 +647,23 @@ export function initWeapons(G) {
       [-0.017, -0.062, -0.313, -0.003, -0.059, -0.322, 0.01, -0.062, -0.315, 0.0054, 0.0048],
     ]
     for (const [kx, ky, kz, mx, my, mz, tx, ty, tz, r1, r2] of lFingers) {
-      glove.push(capG(kx, ky, kz, mx, my, mz, r1))
-      glove.push(capG(mx, my, mz, tx, ty, tz, r2))
-      glove.push(sphG(0.007, kx, ky, kz))
-      glove.push(sphG(0.0058, mx, my, mz))
+      palm.push(capG(kx, ky, kz, mx, my, mz, r1))
+      palm.push(capG(mx, my, mz, tx, ty, tz, r2))
+      glove.push(sphG(0.007, kx, ky, kz))     // knuckle pads stay fabric
+      palm.push(sphG(0.0058, mx, my, mz))
     }
     // C-clamp thumb riding the handguard toward the muzzle
-    glove.push(capG(-0.022, -0.022, -0.3, -0.027, -0.01, -0.34, 0.0078))
-    glove.push(sphG(0.0068, -0.027, -0.01, -0.34))
-    sleeve.push(capG(-0.026, -0.076, -0.284, -0.055, -0.185, -0.15, 0.03))
-    sleeve.push(capG(-0.028, -0.09, -0.268, -0.036, -0.12, -0.235, 0.0325))
+    palm.push(capG(-0.022, -0.022, -0.3, -0.027, -0.01, -0.34, 0.0078))
+    palm.push(sphG(0.0068, -0.027, -0.01, -0.34))
+    // slimmer forearm, and a dark cuff band at the glove-to-sleeve boundary so
+    // the limb has a readable joint instead of running on as one bare tube
+    palm.push(capG(-0.0245, -0.066, -0.292, -0.029, -0.082, -0.278, 0.019))
+    sleeve.push(capG(-0.028, -0.084, -0.276, -0.064, -0.205, -0.128, 0.0215))
     const gm = bake(glove, mGlove, handL)
+    const pm = bake(palm, mPalm, handL)
     const sm = bake(sleeve, mSleeve, handL)
     gm.position.copy(HANDL_PIVOT).negate()
+    pm.position.copy(HANDL_PIVOT).negate()
     sm.position.copy(HANDL_PIVOT).negate()
   }
 
@@ -595,10 +739,13 @@ export function initWeapons(G) {
 
   // ================= poses & animation state =================
   // HIP depth matters: the stock butt sits at gun-local z=+0.344, so the rig
-  // must sit far enough forward (-0.44) that the receiver rear/stock stays
-  // outside the bottom-right frustum corner instead of looming at the near
-  // plane (the "giant ridged block" bug).
-  const HIP = { pos: new THREE.Vector3(0.145, -0.155, -0.44), rot: new THREE.Euler(0, 0.05, 0.015) }
+  // must sit far enough forward that the receiver rear/stock stays outside the
+  // bottom-right frustum corner instead of looming at the near plane (the
+  // "giant ridged block" bug). Pushed from -0.44 to -0.50 and pulled left from
+  // 0.145 to 0.115: that flattens the corner-to-corner foreshortening wedge,
+  // gives the world back the right third of frame, and brings the magwell and
+  // magazine inboard where they actually read. CoD hip framing, roughly.
+  const HIP = { pos: new THREE.Vector3(0.115, -0.168, -0.50), rot: new THREE.Euler(0, 0.05, 0.015) }
   const ADS = { pos: new THREE.Vector3(0, -SIGHT_H, -0.26), rot: new THREE.Euler(0, 0, 0) }
   const SPRINT = { pos: new THREE.Vector3(0.09, -0.19, -0.36), rot: new THREE.Euler(-0.32, 0.55, 0.2) }
   rig.position.copy(HIP.pos)

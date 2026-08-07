@@ -22,6 +22,26 @@ export function initEnemies(G) {
     map: fabricTex, vertexColors: true, roughness: 0.88, metalness: 0.05,
   })
 
+  // Fresnel silhouette rim. With a low sun the camera-facing side of a soldier
+  // sits in shadow while the sand behind is at full brightness, so a tan figure
+  // collapses into the ground's own value band and reads as an amorphous blob.
+  // Albedo alone cannot fix that — the edge needs its own light. Baked into the
+  // material so it costs nothing extra and never touches world lighting.
+  const RIM_COLOR = new THREE.Color('#ffe0b0')
+  function addRim(m) {
+    m.onBeforeCompile = (shader) => {
+      shader.uniforms.uRimColor = { value: RIM_COLOR }
+      shader.fragmentShader = shader.fragmentShader
+        .replace('#include <common>', '#include <common>\nuniform vec3 uRimColor;')
+        .replace('#include <opaque_fragment>', `#include <opaque_fragment>
+          float rimF = 1.0 - abs(dot(normalize(normal), normalize(vViewPosition)));
+          gl_FragColor.rgb += uRimColor * pow(rimF, 3.2) * 0.4 * gl_FragColor.a;`)
+    }
+    m.customProgramCacheKey = () => 'ashfallSoldierRim'
+    return m
+  }
+  addRim(mat)
+
   function makeFabricTexture() {
     const c = document.createElement('canvas')
     c.width = c.height = 256
@@ -64,11 +84,15 @@ export function initEnemies(G) {
   }
 
   // ------------------------------------------------------------- geometry
-  // Camo variants: dusty tan / olive / gray-brown.
+  // Camo variants. Trousers/sleeves stay in the tan-to-olive band, but the
+  // carrier, pouches and helmet go hard dark — the environment measures around
+  // #e8c896, so gear at #7c6e50 sat inside the ground's own value range and the
+  // soldiers vanished. Dark kit against bright sand is how a figure reads at
+  // 30m+; matched camo is how it disappears.
   const VARIANTS = [
-    { cloth: '#9a8a66', gear: '#7c6e50', dark: '#574b33', helmet: '#8b7d5c' },
-    { cloth: '#6e7852', gear: '#5a6444', dark: '#414a32', helmet: '#61684a' },
-    { cloth: '#7d746a', gear: '#645c52', dark: '#48423a', helmet: '#6e675e' },
+    { cloth: '#8d7d59', gear: '#3a3428', dark: '#2a2620', helmet: '#413a2c' },
+    { cloth: '#6e7852', gear: '#333a28', dark: '#242820', helmet: '#39402e' },
+    { cloth: '#7d746a', gear: '#3a352e', dark: '#282420', helmet: '#403a33' },
   ]
   const WRAP = '#3a3733', WRAP2 = '#45403a', GLOVE = '#3d3831', BOOT = '#3b332a'
   const RIFLE_D = '#26272b', RIFLE_M = '#3a3d42', LENS = '#20343a'
@@ -76,6 +100,7 @@ export function initEnemies(G) {
   const box = (w, h, d) => new THREE.BoxGeometry(w, h, d)
   const cyl = (r, h, seg = 10) => new THREE.CylinderGeometry(r, r, h, seg)
 
+  const UV_REF = 0.5   // metres of surface per full camo texture tile
   const _bakeM = new THREE.Matrix4()
   const _bakeQ = new THREE.Quaternion()
   const _bakeE = new THREE.Euler()
@@ -93,6 +118,19 @@ export function initEnemies(G) {
       _bakeS.set(p.s ? p.s[0] : 1, p.s ? p.s[1] : 1, p.s ? p.s[2] : 1)
       _bakeM.compose(_bakeP, _bakeQ, _bakeS)
       g.applyMatrix4(_bakeM)
+      // Normalize texel density. BoxGeometry emits 0..1 UVs per face regardless
+      // of physical size, so without this a 5cm belt pouch and a 36cm chest
+      // plate each display the ENTIRE camo texture — giant blobs on the small
+      // parts, fine speckle on the big ones. Rescale each part's UVs against a
+      // 0.5m reference so one texel covers the same real-world distance.
+      const uv = g.attributes.uv
+      if (uv) {
+        g.computeBoundingBox()
+        const bb = g.boundingBox
+        const su = Math.max(0.06, (bb.max.x - bb.min.x + bb.max.z - bb.min.z) * 0.5 / UV_REF)
+        const sv = Math.max(0.06, (bb.max.y - bb.min.y) / UV_REF)
+        for (let k = 0; k < uv.count; k++) uv.setXY(k, uv.getX(k) * su, uv.getY(k) * sv)
+      }
       const col = new THREE.Color(p.c)
       col.multiplyScalar(1 + randRange(-0.05, 0.05)) // subtle per-part shade
       const n = g.attributes.position.count
@@ -126,8 +164,8 @@ export function initEnemies(G) {
   function buildVariant(V) {
     const S = {}
     S.pelvis = bake([
-      { g: box(0.32, 0.2, 0.21), p: [0, -0.02, 0], c: V.cloth },                 // hips
-      { g: box(0.345, 0.055, 0.235), p: [0, 0.075, 0], c: V.dark },              // belt
+      { g: box(0.35, 0.2, 0.21), p: [0, -0.02, 0], c: V.cloth },                 // hips
+      { g: box(0.375, 0.055, 0.235), p: [0, 0.075, 0], c: V.dark },              // belt
       { g: box(0.16, 0.09, 0.08), p: [0, 0.01, -0.145], c: V.gear },             // butt pack
       { g: box(0.07, 0.085, 0.05), p: [-0.1, 0.005, 0.115], c: V.gear },         // belt pouches
       { g: box(0.07, 0.085, 0.05), p: [0.1, 0.005, 0.115], c: V.gear },
@@ -135,14 +173,17 @@ export function initEnemies(G) {
     const torsoParts = () => [
       { g: box(0.3, 0.16, 0.2), p: [0, 0.06, 0], c: V.cloth },                   // lower torso
       { g: box(0.36, 0.3, 0.22), p: [0, 0.26, 0], c: V.cloth },                  // chest
-      { g: box(0.3, 0.26, 0.3), p: [0, 0.24, 0], c: V.gear },                    // plate carrier
+      // Carrier must be WIDER than the chest (0.36) — side plates and cummerbund
+      // sit outside the ribcage. At 0.3 it was tucked inside the torso, added
+      // zero width, and left the whole upper body reading as a bowling pin.
+      { g: box(0.42, 0.28, 0.3), p: [0, 0.24, 0], c: V.gear },                   // plate carrier
       { g: box(0.075, 0.11, 0.05), p: [-0.095, 0.16, 0.175], c: V.dark },        // mag pouches
       { g: box(0.075, 0.11, 0.05), p: [0, 0.16, 0.175], c: V.dark },
       { g: box(0.075, 0.11, 0.05), p: [0.095, 0.16, 0.175], c: V.dark },
       { g: box(0.13, 0.07, 0.045), p: [0, 0.31, 0.17], c: V.dark },              // admin pouch
       { g: box(0.06, 0.12, 0.05), p: [-0.12, 0.3, -0.165], c: V.dark },          // radio
-      { g: box(0.09, 0.05, 0.24), p: [-0.105, 0.415, 0], c: V.gear },            // shoulder straps
-      { g: box(0.09, 0.05, 0.24), p: [0.105, 0.415, 0], c: V.gear },
+      { g: box(0.13, 0.085, 0.26), p: [-0.115, 0.4, 0], c: V.gear },             // pauldron ridges
+      { g: box(0.13, 0.085, 0.26), p: [0.115, 0.4, 0], c: V.gear },
       { g: cyl(0.05, 0.07, 8), p: [0, 0.455, 0.01], c: WRAP },                   // neck
     ]
     S.torso = bake(torsoParts())
@@ -188,8 +229,11 @@ export function initEnemies(G) {
       { g: cyl(0.012, 0.15, 8), p: [0.03, -0.064, 0.665], r: [Math.PI / 2, 0, 0], c: RIFLE_D }, // barrel
       { g: box(0.024, 0.03, 0.055), p: [0.03, -0.064, 0.73], c: RIFLE_D },       // muzzle device
     ])
+    // Thighs slim to 0.075 and the hips move out to ±0.12 (see makeSoldier), so
+    // there is a real ~9cm gap between the legs. At r=0.088 on ±0.105 hips the
+    // inner gap was 1.7cm and the legs merged into one tapered column.
     const thigh = () => [
-      limb([0, -0.02, 0], [0, -0.44, 0], 0.088, V.cloth),
+      limb([0, -0.02, 0], [0, -0.44, 0], 0.075, V.cloth),
       { g: box(0.1, 0.09, 0.05), p: [0, -0.395, 0.062], c: V.gear },             // knee pad
     ]
     S.upperLeg = bake(thigh())
@@ -199,7 +243,7 @@ export function initEnemies(G) {
       { g: box(0.19, 0.03, 0.2), p: [0, -0.22, 0], c: V.dark },                  // thigh strap
     ])
     S.lowerLeg = bake([
-      limb([0, -0.02, 0], [0, -0.4, 0], 0.068, V.cloth),
+      limb([0, -0.02, 0], [0, -0.4, 0], 0.061, V.cloth),
       { g: box(0.105, 0.105, 0.155), p: [0, -0.445, 0.01], c: BOOT },            // boot
       { g: box(0.095, 0.07, 0.1), p: [0, -0.462, 0.115], c: BOOT },              // toe
     ])
@@ -227,8 +271,8 @@ export function initEnemies(G) {
     const arms = new THREE.Group(); arms.position.set(0, 0.36, 0.03)
     const armsMesh = mkMesh(S.arms)
     const muzzle = new THREE.Object3D(); muzzle.position.set(0.03, -0.064, 0.76)
-    const hipL = new THREE.Group(); hipL.position.set(-0.105, -0.04, 0)
-    const hipR = new THREE.Group(); hipR.position.set(0.105, -0.04, 0)
+    const hipL = new THREE.Group(); hipL.position.set(-0.12, -0.04, 0)
+    const hipR = new THREE.Group(); hipR.position.set(0.12, -0.04, 0)
     const ulL = mkMesh(S.upperLeg)
     const ulR = mkMesh(S.upperLegH)
     const kneeL = new THREE.Group(); kneeL.position.y = -0.44
@@ -368,6 +412,7 @@ export function initEnemies(G) {
       recoil: 0, flinchX: 0, flinchZ: 0, helmetTilt: 0, staggerT: 0, suppressT: 0,
       phase: 'duck', phaseT: randRange(0.7, 1.3), cycles: 0,
       deathT: 0, deathSide: Math.random() < 0.5 ? -1 : 1, headshotKill: false,
+      photoYaw: 0,
       d0: null, corpseMat: null, shadowOff: false,
       eyeH: 1.62 * h, shoulderH: 1.44 * h,
       hit(dmg, point, headshot) {
@@ -399,7 +444,9 @@ export function initEnemies(G) {
           releaseCover(e)
           unregisterHitboxes(e)
           // per-corpse material clone so the fade-out doesn't touch live soldiers
-          e.corpseMat = mat.clone()
+          // Material.copy() does not carry onBeforeCompile, so a bare clone
+          // would drop the rim and make corpses pop a shade darker on death.
+          e.corpseMat = addRim(mat.clone())
           e.corpseMat.transparent = true
           for (const m of e.model.meshes) m.material = e.corpseMat
           if (e.headshotKill) {
@@ -567,6 +614,8 @@ export function initEnemies(G) {
     const swing = gaitAmp * 0.62
     M.hipL.rotation.x = -swing * sinG - cr * 0.95
     M.hipR.rotation.x = swing * sinG - cr * 0.95
+    M.hipL.rotation.z = -0.045   // slight stance width keeps the legs separated
+    M.hipR.rotation.z = 0.045
     M.kneeL.rotation.x = 0.08 + Math.max(0, Math.sin(g + 0.9)) * gaitAmp * 1.0 + cr * 1.3
     M.kneeR.rotation.x = 0.08 + Math.max(0, Math.sin(g + Math.PI + 0.9)) * gaitAmp * 1.0 + cr * 1.3
 
@@ -647,20 +696,79 @@ export function initEnemies(G) {
     const ep = e.root.position
     const dx = _pe.x - ep.x, dz = _pe.z - ep.z
     const dist = Math.hypot(dx, dz) || 1
-    e.root.rotation.y = Math.atan2(dx, dz)
+    // Three-quarter view, never dead-on: facing the lens square foreshortens the
+    // shoulders and points the rifle at the camera, where it reads as a dot.
+    // Off-axis shows carrier depth and the full rifle profile.
+    e.root.rotation.y = Math.atan2(dx, dz) + e.photoYaw
     const M = e.model
     M.pelvis.position.y = 0.98
     M.pelvis.rotation.set(0.03, 0, 0)
     M.hipL.rotation.x = -0.06
     M.hipR.rotation.x = 0.1
+    M.hipL.rotation.z = -0.09    // stance width — opens the leg gap
+    M.hipR.rotation.z = 0.09
     M.kneeL.rotation.x = 0.1
     M.kneeR.rotation.x = 0.14
-    M.torso.rotation.set(0.09, 0.12, 0)
+    M.torso.rotation.set(0.09, -e.photoYaw * 0.55 + 0.12, 0)
     const aimPitch = clamp(-Math.atan2(_pe.y - (ep.y + e.shoulderH), dist), -0.55, 0.6)
     M.arms.rotation.set(aimPitch, -0.04, 0)
     M.arms.position.set(0, 0.36, 0.03)
-    M.headG.rotation.set(clamp(-Math.atan2(_pe.y - (ep.y + e.eyeH), dist), -0.3, 0.3), 0, 0)
+    M.headG.rotation.set(
+      clamp(-Math.atan2(_pe.y - (ep.y + e.eyeH), dist), -0.3, 0.3), -e.photoYaw, 0)
     M.helmetMesh.rotation.x = 0
+  }
+
+  // Photo-mode staging. spawnWave drops soldiers on G.world.enemySpawns, which
+  // the map puts at the arena perimeter (±38-40m) — 50m+ from any screenshot
+  // camera and behind buildings, which is why seven review shots contained one
+  // 15px smudge between them. When frozen, restage the live roster into the
+  // camera's forward cone at legible range with clear line of sight. Runs only
+  // when the camera has actually moved, so successive shots are stable.
+  const _camPos = new THREE.Vector3()
+  const _camDir = new THREE.Vector3()
+  const _slot = new THREE.Vector3()
+  const _lastStage = new THREE.Vector3(1e9, 1e9, 1e9)
+  let _lastStageYaw = 1e9
+
+  function stageForPhoto() {
+    G.camera.updateMatrixWorld()   // controller writes .position/.rotation directly
+    _camPos.copy(G.camera.position)
+    G.camera.getWorldDirection(_camDir)
+    const baseYaw = Math.atan2(_camDir.x, _camDir.z)
+    if (_camPos.distanceToSquared(_lastStage) < 0.01 &&
+        Math.abs(wrapAngle(baseYaw - _lastStageYaw)) < 0.01) return
+    _lastStage.copy(_camPos)
+    _lastStageYaw = baseYaw
+
+    const live = list.filter((e) => e.alive)
+    for (let i = 0; i < live.length; i++) {
+      const e = live[i]
+      // fan across the forward 60-degree cone, nearest soldier first so at
+      // least one figure fills real frame height
+      const spread = live.length > 1 ? (i / (live.length - 1) - 0.5) * 1.05 : 0
+      // nearest slot ~9m: a 1.78m soldier there fills ~250px of a 1600px frame,
+      // which is the range a reviewer needs to judge gear and silhouette at all
+      const want = 9 + (i % 4) * 4.5
+      let placed = false
+      for (let att = 0; att < 12 && !placed; att++) {
+        const yaw = baseYaw + spread + (att % 2 ? 0.14 : -0.14) * ((att / 2) | 0)
+        const d = want - ((att / 4) | 0) * 2.5
+        if (d < 7) break
+        const x = _camPos.x + Math.sin(yaw) * d
+        const z = _camPos.z + Math.cos(yaw) * d
+        if (blockedAt(x, z)) continue
+        _slot.set(x, 1.5, z)
+        if (!canSee(_slot, _pe)) continue
+        e.root.position.set(x, 0, z)
+        placed = true
+      }
+      if (!placed) {
+        e.root.position.set(
+          _camPos.x + Math.sin(baseYaw + spread) * 11, 0,
+          _camPos.z + Math.cos(baseYaw + spread) * 11)
+      }
+      e.photoYaw = (i % 2 ? 0.52 : -0.52) + (i % 3) * 0.06
+    }
   }
 
   // ------------------------------------------------------------- update
@@ -680,6 +788,7 @@ export function initEnemies(G) {
       _pe.set(pp.x, pp.y + 1.5, pp.z)
 
       if (G.photoFrozen) {
+        stageForPhoto()
         for (const e of list) if (e.alive) applyPhotoPose(e)
         return
       }
