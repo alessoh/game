@@ -5,8 +5,13 @@ campaign — built entirely with **Three.js**, zero downloaded assets. Every
 texture is generated procedurally in-browser, every sound is synthesized with
 WebAudio, and the whole game ships as a static Vite build.
 
-**Play:** deploy link in the repo description · **Engine:** Three.js r185 ·
-**Install size:** ~150KB gzipped
+**Play:** [ashfall-fps.vercel.app](https://ashfall-fps.vercel.app) ·
+**Engine:** Three.js r185 · **Bundle:** ~247KB gzipped
+
+> **Note:** the Vercel project currently has *Vercel Authentication* enabled, so
+> the link asks for a login. Turn it off at **Vercel → project `ashfall` →
+> Settings → Deployment Protection → Vercel Authentication → Disabled** to make
+> it publicly playable.
 
 ## The game
 
@@ -63,3 +68,29 @@ Small hand-rolled module system around a shared context `G` — see
 [CONTRACT.md](CONTRACT.md). Renderer, world, player, AI, FX, audio, and UI are
 isolated modules communicating only through events, which let the codebase be
 built and iterated by parallel AI agents without merge conflicts.
+
+## How it was built
+
+Every subsystem was written by a parallel AI agent working against the frozen
+module contract, then put through repeated rounds of adversarial visual review:
+harsh "art director" critic agents graded 1600×900 in-engine frames against
+modern Call of Duty campaign stills, and fixer agents applied their punch lists.
+
+The critics were genuinely useful because they measured rather than vibed. The
+most valuable finding of the whole project came from one of them: the colour
+grade was clamping to `[0,1]` *before* its additive warm tinting, which pinned
+the red channel across 13–38% of every frame. That single-channel blowout — not
+the textures, which everyone had blamed — was why sand and sky read as flat
+plastic.
+
+Final critic scores on the last reviewed round were **3.5 / 4 / 3 out of 10**
+against a CoD reference, and their verdict was unanimous that a real Call of
+Duty frame wins a blind comparison. Substantial work landed after those scores
+(the grade shoulder, the sky IBL probe, the environment detail pass, character
+bulk), but the honest summary stands: this is a strong browser FPS, not a
+$300M console production, and it does not clear that bar.
+
+## Credits
+
+Built with [Claude Code](https://claude.com/claude-code). No third-party art,
+audio, or model assets — `three` is the only runtime dependency.
