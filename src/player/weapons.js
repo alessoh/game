@@ -1,10 +1,150 @@
 import * as THREE from 'three'
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js'
 import { damp, lerp, randRange, clamp } from '../core/utils.js'
 
-// Weapon system: viewmodel rig (in G.vmScene), hitscan firing, ADS, reload.
+// Weapon system: M4-class rifle viewmodel (in G.vmScene), gloved hands,
+// procedural timeline animation, hitscan firing, ADS, staged reload.
 // Emits: 'fire' {origin,dir,muzzleWorld}, 'hit' {point,normal,object,surface},
 //        'enemyHit' {enemy,part,dmg,point}, 'reloadStart', 'reloadEnd',
-//        'ammoChange' {mag,reserve}, 'adsChange' {frac}
+//        'ammoChange' {mag,reserve}, 'adsChange' {frac},
+//        'shellEject' {pos,vel} (world-space casing spawn, optional for fx)
+
+// ---------- procedural textures ----------
+function makeTex(w, h, draw) {
+  const c = document.createElement('canvas')
+  c.width = w; c.height = h
+  draw(c.getContext('2d'), w, h)
+  const t = new THREE.CanvasTexture(c)
+  t.wrapS = t.wrapT = THREE.RepeatWrapping
+  return t
+}
+
+// fine noise for polymer / fabric bump
+function grainTexture() {
+  return makeTex(96, 96, (ctx, w, h) => {
+    const img = ctx.createImageData(w, h)
+    for (let i = 0; i < img.data.length; i += 4) {
+      const v = 118 + Math.random() * 36 | 0
+      img.data[i] = img.data[i + 1] = img.data[i + 2] = v
+      img.data[i + 3] = 255
+    }
+    ctx.putImageData(img, 0, 0)
+  })
+}
+
+// roughness map: base wear blotches + thin polished scratch streaks
+function scratchTexture() {
+  return makeTex(256, 256, (ctx, w, h) => {
+    ctx.fillStyle = '#d8d8d8'
+    ctx.fillRect(0, 0, w, h)
+    for (let i = 0; i < 60; i++) { // soft blotches
+      ctx.fillStyle = Math.random() < 0.5 ? 'rgba(200,200,200,0.25)' : 'rgba(240,240,240,0.25)'
+      const r = randRange(8, 40)
+      ctx.beginPath()
+      ctx.arc(Math.random() * w, Math.random() * h, r, 0, Math.PI * 2)
+      ctx.fill()
+    }
+    for (let i = 0; i < 90; i++) { // polished scratches (darker = smoother)
+      const g = 90 + Math.random() * 70 | 0
+      ctx.strokeStyle = `rgba(${g},${g},${g},${randRange(0.25, 0.7)})`
+      ctx.lineWidth = Math.random() < 0.8 ? 1 : 2
+      const x = Math.random() * w, y = Math.random() * h
+      const a = Math.random() * Math.PI, l = randRange(6, 46)
+      ctx.beginPath()
+      ctx.moveTo(x, y)
+      ctx.lineTo(x + Math.cos(a) * l, y + Math.sin(a) * l)
+      ctx.stroke()
+    }
+    for (let i = 0; i < 14; i++) { // bright rough nicks
+      ctx.fillStyle = 'rgba(255,255,255,0.8)'
+      ctx.fillRect(Math.random() * w, Math.random() * h, 2, 2)
+    }
+  })
+}
+
+// suppressor body: dark with heat-discoloration band near the rear + weld rings
+function suppressorTexture() {
+  return makeTex(64, 256, (ctx, w, h) => {
+    ctx.fillStyle = '#191a1d'
+    ctx.fillRect(0, 0, w, h)
+    // canvas top = v=1 = rear (blast chamber): straw -> blue -> purple heat band
+    const bands = [
+      [10, 34, 'rgba(146,104,52,0.55)'],   // straw
+      [30, 58, 'rgba(66,92,138,0.50)'],    // blue
+      [52, 78, 'rgba(104,70,120,0.38)'],   // purple
+    ]
+    for (const [y0, y1, col] of bands) {
+      const g = ctx.createLinearGradient(0, y0, 0, y1)
+      g.addColorStop(0, 'rgba(0,0,0,0)')
+      g.addColorStop(0.5, col)
+      g.addColorStop(1, 'rgba(0,0,0,0)')
+      ctx.fillStyle = g
+      ctx.fillRect(0, y0, w, y1 - y0)
+    }
+    for (let y = 24; y < h; y += 38) { // faint baffle weld rings
+      ctx.fillStyle = 'rgba(120,124,130,0.16)'
+      ctx.fillRect(0, y, w, 2)
+    }
+    for (let i = 0; i < 220; i++) { // vertical heat streak noise
+      ctx.fillStyle = `rgba(${140 + Math.random() * 60 | 0},${120 + Math.random() * 40 | 0},90,${Math.random() * 0.06})`
+      ctx.fillRect(Math.random() * w, Math.random() * h, 1, randRange(4, 20))
+    }
+  })
+}
+
+// star-shaped muzzle flash sprite (additive; black stays invisible)
+function flashTexture() {
+  return makeTex(128, 128, (ctx, w, h) => {
+    ctx.fillStyle = '#000'
+    ctx.fillRect(0, 0, w, h)
+    const cx = w / 2, cy = h / 2
+    ctx.translate(cx, cy)
+    for (let i = 0; i < 7; i++) { // spikes
+      ctx.rotate(Math.PI * 2 / 7)
+      const g = ctx.createLinearGradient(0, 0, 60, 0)
+      g.addColorStop(0, 'rgba(255,240,200,0.95)')
+      g.addColorStop(0.4, 'rgba(255,180,90,0.5)')
+      g.addColorStop(1, 'rgba(255,120,40,0)')
+      ctx.fillStyle = g
+      ctx.beginPath()
+      ctx.moveTo(0, -5)
+      ctx.lineTo(62, 0)
+      ctx.lineTo(0, 5)
+      ctx.fill()
+    }
+    ctx.setTransform(1, 0, 0, 1, 0, 0)
+    const core = ctx.createRadialGradient(cx, cy, 0, cx, cy, 26)
+    core.addColorStop(0, 'rgba(255,255,240,1)')
+    core.addColorStop(0.5, 'rgba(255,200,120,0.75)')
+    core.addColorStop(1, 'rgba(255,140,50,0)')
+    ctx.fillStyle = core
+    ctx.beginPath()
+    ctx.arc(cx, cy, 26, 0, Math.PI * 2)
+    ctx.fill()
+  })
+}
+
+// soft round puff with real alpha (normal blending)
+function smokeTexture() {
+  return makeTex(64, 64, (ctx, w, h) => {
+    const g = ctx.createRadialGradient(w / 2, h / 2, 2, w / 2, h / 2, w / 2)
+    g.addColorStop(0, 'rgba(235,232,228,0.5)')
+    g.addColorStop(0.55, 'rgba(225,222,218,0.22)')
+    g.addColorStop(1, 'rgba(220,218,215,0)')
+    ctx.fillStyle = g
+    ctx.fillRect(0, 0, w, h)
+  })
+}
+
+// ---------- easing ----------
+const smoothT = (t) => t <= 0 ? 0 : t >= 1 ? 1 : t * t * (3 - 2 * t)
+const easeInC = (t) => t * t * t
+const easeOutC = (t) => { const u = 1 - t; return 1 - u * u * u }
+const ph = (t, a, b) => clamp((t - a) / (b - a), 0, 1)
+
+const HPI = Math.PI / 2
+const UP = new THREE.Vector3(0, 1, 0)
+
 export function initWeapons(G) {
   const W = {
     mag: 30, magSize: 30, reserve: 150,
@@ -15,53 +155,492 @@ export function initWeapons(G) {
   }
   G.weapons = W
 
-  // --- viewmodel lighting (vmScene has its own lights)
-  const vmSun = new THREE.DirectionalLight('#ffdfae', 2.2)
-  vmSun.position.set(0.6, 1.2, 0.4)
-  G.vmScene.add(vmSun)
-  G.vmScene.add(new THREE.HemisphereLight('#9db6d8', '#6d5a42', 0.7))
+  // --- viewmodel lighting: warm sun key (sun sits front-right in the sky),
+  //     cool sky fill from the left, subtle warm rim from behind the barrel.
+  const vmKey = new THREE.DirectionalLight('#ffd9a4', 2.5)
+  vmKey.position.set(0.6, 0.85, -0.35)
+  const vmFill = new THREE.DirectionalLight('#8fa9cc', 0.55)
+  vmFill.position.set(-0.7, 0.25, 0.55)
+  const vmRim = new THREE.DirectionalLight('#ffefd0', 0.65)
+  vmRim.position.set(0.12, 0.4, -1.0)
+  const vmHemi = new THREE.HemisphereLight('#a8bcd8', '#6d5a42', 0.5)
+  G.vmScene.add(vmKey, vmFill, vmRim, vmHemi)
 
-  // --- placeholder rifle (builder agent replaces with detailed model)
+  // tiny procedural golden-hour equirect -> PMREM environment so the anodized
+  // metals actually read (specular metals are near-black without an env map)
+  {
+    const envTex = makeTex(128, 64, (ctx, w, h) => {
+      const sky = ctx.createLinearGradient(0, 0, 0, h * 0.55)
+      sky.addColorStop(0, '#7f9cc4')
+      sky.addColorStop(0.7, '#e8b06a')
+      sky.addColorStop(1, '#ffcf8a')
+      ctx.fillStyle = sky
+      ctx.fillRect(0, 0, w, h * 0.55)
+      const gnd = ctx.createLinearGradient(0, h * 0.55, 0, h)
+      gnd.addColorStop(0, '#8a6a44')
+      gnd.addColorStop(1, '#40311f')
+      ctx.fillStyle = gnd
+      ctx.fillRect(0, h * 0.55, w, h * 0.45)
+      const sun = ctx.createRadialGradient(w * 0.68, h * 0.45, 1, w * 0.68, h * 0.45, 10)
+      sun.addColorStop(0, 'rgba(255,244,214,1)')
+      sun.addColorStop(0.4, 'rgba(255,210,130,0.75)')
+      sun.addColorStop(1, 'rgba(255,190,110,0)')
+      ctx.fillStyle = sun
+      ctx.beginPath()
+      ctx.arc(w * 0.68, h * 0.45, 10, 0, Math.PI * 2)
+      ctx.fill()
+    })
+    envTex.mapping = THREE.EquirectangularReflectionMapping
+    envTex.colorSpace = THREE.SRGBColorSpace
+    const pmrem = new THREE.PMREMGenerator(G.renderer)
+    G.vmScene.environment = pmrem.fromEquirectangular(envTex).texture
+    G.vmScene.environmentIntensity = 0.55
+    pmrem.dispose()
+    envTex.dispose()
+  }
+
+  // --- materials
+  const grain = grainTexture()
+  const scratch = scratchTexture()
+  scratch.repeat.set(2, 1)
+  const grain2 = grain.clone()
+  grain2.repeat.set(3, 3)
+
+  const mDark = new THREE.MeshStandardMaterial({
+    color: '#212326', roughness: 0.5, metalness: 0.82,
+    roughnessMap: scratch, bumpMap: grain, bumpScale: 0.0002,
+  })
+  const mMid = new THREE.MeshStandardMaterial({
+    color: '#2e3134', roughness: 0.42, metalness: 0.85, roughnessMap: scratch,
+  })
+  const mLight = new THREE.MeshStandardMaterial({
+    color: '#878c92', roughness: 0.34, metalness: 0.95, roughnessMap: scratch,
+  })
+  const mPoly = new THREE.MeshStandardMaterial({
+    color: '#34373a', roughness: 0.88, metalness: 0.04,
+    bumpMap: grain2, bumpScale: 0.0007,
+  })
+  const mPolyD = new THREE.MeshStandardMaterial({
+    color: '#26282b', roughness: 0.9, metalness: 0.03,
+    bumpMap: grain2, bumpScale: 0.0006,
+  })
+  const mMag = new THREE.MeshStandardMaterial({
+    color: '#2b2d2f', roughness: 0.82, metalness: 0.05,
+    bumpMap: grain2, bumpScale: 0.0005,
+  })
+  const mSup = new THREE.MeshStandardMaterial({
+    color: '#ffffff', map: suppressorTexture(),
+    roughness: 0.52, metalness: 0.8, roughnessMap: scratch,
+  })
+  const mGlove = new THREE.MeshStandardMaterial({
+    color: '#565843', roughness: 0.94, metalness: 0,
+    bumpMap: grain2, bumpScale: 0.001,
+  })
+  const mSleeve = new THREE.MeshStandardMaterial({
+    color: '#a8905f', roughness: 0.97, metalness: 0,
+    bumpMap: grain2, bumpScale: 0.0012,
+  })
+  const mBrass = new THREE.MeshStandardMaterial({ color: '#c9a24b', metalness: 1, roughness: 0.35 })
+  const mLensF = new THREE.MeshPhysicalMaterial({
+    color: '#9fd8cf', transparent: true, opacity: 0.28, roughness: 0.04,
+    metalness: 0, clearcoat: 1, clearcoatRoughness: 0.05,
+    side: THREE.DoubleSide, depthWrite: false,
+  })
+  const mLensR = new THREE.MeshPhysicalMaterial({
+    color: '#b8e2da', transparent: true, opacity: 0.18, roughness: 0.04,
+    metalness: 0, clearcoat: 1, clearcoatRoughness: 0.05,
+    side: THREE.DoubleSide, depthWrite: false,
+  })
+
+  // --- geometry builders (init-time only)
+  const bq = new THREE.Quaternion()
+  const bv = new THREE.Vector3()
+  function boxG(w, h, d, x, y, z, rx = 0, ry = 0, rz = 0) {
+    const g = new THREE.BoxGeometry(w, h, d)
+    if (ry) g.rotateY(ry)
+    if (rx) g.rotateX(rx)
+    if (rz) g.rotateZ(rz)
+    g.translate(x, y, z)
+    return g
+  }
+  function cylG(r1, r2, h, seg, x, y, z, rx = 0, ry = 0, rz = 0) {
+    const g = new THREE.CylinderGeometry(r1, r2, h, seg)
+    if (ry) g.rotateY(ry)
+    if (rx) g.rotateX(rx)
+    if (rz) g.rotateZ(rz)
+    g.translate(x, y, z)
+    return g
+  }
+  function capG(ax, ay, az, bx, by, bz, r) {
+    const dx = bx - ax, dy = by - ay, dz = bz - az
+    const len = Math.sqrt(dx * dx + dy * dy + dz * dz)
+    const g = new THREE.CapsuleGeometry(r, len, 4, 10)
+    bq.setFromUnitVectors(UP, bv.set(dx / len, dy / len, dz / len))
+    g.applyQuaternion(bq)
+    g.translate((ax + bx) / 2, (ay + by) / 2, (az + bz) / 2)
+    return g
+  }
+  function sphG(r, x, y, z) {
+    const g = new THREE.SphereGeometry(r, 10, 8)
+    g.translate(x, y, z)
+    return g
+  }
+  function bake(list, mat, parent) {
+    const m = new THREE.Mesh(mergeGeometries(list), mat)
+    parent.add(m)
+    return m
+  }
+
+  // ================= rifle build (gun local: -Z muzzle, +Y up, +X right) ====
   const rig = new THREE.Group()
   const gun = new THREE.Group()
-  const mDark = new THREE.MeshStandardMaterial({ color: '#26282a', roughness: 0.45, metalness: 0.7 })
-  const mPoly = new THREE.MeshStandardMaterial({ color: '#3b3e40', roughness: 0.8, metalness: 0.1 })
-  const receiver = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.07, 0.34), mDark)
-  const barrel = new THREE.Mesh(new THREE.CylinderGeometry(0.011, 0.011, 0.3, 12), mDark)
-  barrel.rotation.x = Math.PI / 2
-  barrel.position.set(0, 0.01, -0.3)
-  const magMesh = new THREE.Mesh(new THREE.BoxGeometry(0.035, 0.13, 0.07), mPoly)
-  magMesh.position.set(0, -0.09, -0.02)
-  magMesh.rotation.x = 0.15
-  const stock = new THREE.Mesh(new THREE.BoxGeometry(0.04, 0.06, 0.16), mPoly)
-  stock.position.set(0, -0.005, 0.24)
-  gun.add(receiver, barrel, magMesh, stock)
   rig.add(gun)
   G.vmScene.add(rig)
 
-  // muzzle flash quad in viewmodel + light
-  const flashMat = new THREE.MeshBasicMaterial({
-    color: '#ffd9a0', transparent: true, opacity: 0, blending: THREE.AdditiveBlending, depthWrite: false,
+  const SIGHT_H = 0.088             // optic axis height == -ADS.pos.y
+  const MUZ = new THREE.Vector3(0, 0.02, -0.662)
+  const PORT = new THREE.Vector3(0.028, 0.030, -0.045)
+
+  const dark = [], mid = [], light = [], poly = [], polyD = [], sup = []
+  const gloveR = [], sleeveR = []
+
+  // upper receiver
+  dark.push(boxG(0.046, 0.052, 0.31, 0, 0.024, -0.01))
+  // lower receiver
+  dark.push(boxG(0.044, 0.048, 0.185, 0, -0.019, 0.04))
+  // magwell + flared lip
+  dark.push(boxG(0.05, 0.04, 0.062, 0, -0.045, -0.03))
+  mid.push(boxG(0.054, 0.01, 0.066, 0, -0.062, -0.03))
+  // top rail base (receiver through handguard)
+  mid.push(boxG(0.036, 0.007, 0.5, 0, 0.0535, -0.115))
+  // ejection port: recess, open door, brass deflector, forward assist
+  dark.push(boxG(0.002, 0.024, 0.055, 0.0225, 0.024, -0.045))
+  dark.push(boxG(0.0015, 0.026, 0.056, 0.03, 0.012, -0.045, 0, 0, -1.35))
+  mid.push(boxG(0.006, 0.02, 0.012, 0.026, 0.024, -0.012, 0, 0.4, 0))
+  mid.push(cylG(0.007, 0.007, 0.01, 10, 0.026, 0.024, 0.02, 0, 0, HPI))
+  // charging handle: T-bar + shaft + latch
+  dark.push(boxG(0.05, 0.008, 0.014, 0, 0.0515, 0.128))
+  dark.push(boxG(0.012, 0.007, 0.05, 0, 0.0515, 0.1))
+  dark.push(boxG(0.01, 0.006, 0.012, -0.028, 0.0515, 0.126))
+  // fire selector (left), mag release (right), bolt catch (left)
+  mid.push(cylG(0.006, 0.006, 0.006, 10, -0.0235, 0.008, 0.055, 0, 0, HPI))
+  light.push(boxG(0.004, 0.007, 0.025, -0.026, 0.01, 0.043))
+  light.push(cylG(0.005, 0.005, 0.005, 8, 0.0235, 0.005, -0.005, 0, 0, HPI))
+  mid.push(boxG(0.004, 0.018, 0.014, -0.0235, 0.01, -0.01))
+  // trigger guard + trigger
+  dark.push(boxG(0.007, 0.004, 0.055, 0, -0.052, 0.048))
+  dark.push(boxG(0.007, 0.014, 0.004, 0, -0.046, 0.022))
+  light.push(boxG(0.005, 0.02, 0.006, 0, -0.04, 0.047, 0.25, 0, 0))
+  // pistol grip: raked body + backstrap curve + base plug
+  poly.push(boxG(0.03, 0.092, 0.04, 0, -0.084, 0.094, -0.42, 0, 0))
+  poly.push(capG(0, -0.045, 0.093, 0, -0.125, 0.13, 0.012))
+  polyD.push(boxG(0.028, 0.006, 0.038, 0, -0.128, 0.112, -0.42, 0, 0))
+  // buffer tube + castle nut + collapsible stock: slim CTR-style body with a
+  // sloped underside wedge, cheek riser over the tube, butt pad, release lever
+  mid.push(cylG(0.0145, 0.0145, 0.15, 12, 0, 0.018, 0.2, HPI, 0, 0))
+  dark.push(cylG(0.017, 0.017, 0.008, 12, 0, 0.018, 0.132, HPI, 0, 0))
+  poly.push(boxG(0.034, 0.044, 0.095, 0, 0.002, 0.288))
+  poly.push(boxG(0.03, 0.034, 0.045, 0, -0.021, 0.312, -0.42, 0, 0))   // sloped toe
+  poly.push(boxG(0.028, 0.014, 0.07, 0, 0.031, 0.29))                  // cheek riser
+  polyD.push(boxG(0.038, 0.062, 0.011, 0, -0.006, 0.338, 0.06, 0, 0))  // butt pad
+  polyD.push(boxG(0.02, 0.009, 0.028, 0, -0.024, 0.272))               // release lever
+  // sling swivel loop on left of stock
+  const sling = new THREE.TorusGeometry(0.0075, 0.0018, 6, 12)
+  sling.rotateY(HPI)
+  sling.translate(-0.02, 0, 0.3)
+  mid.push(sling)
+  // handguard: octagonal free-float tube + front cap + M-LOK slot insets
+  mid.push(cylG(0.027, 0.027, 0.2, 8, 0, 0.02, -0.275, HPI, Math.PI / 8, 0))
+  dark.push(cylG(0.0275, 0.0275, 0.008, 8, 0, 0.02, -0.376, HPI, Math.PI / 8, 0))
+  light.push(cylG(0.0278, 0.0278, 0.002, 8, 0, 0.02, -0.377, HPI, Math.PI / 8, 0))
+  for (const zx of [-0.22, -0.275, -0.33]) {
+    polyD.push(boxG(0.002, 0.01, 0.045, 0.0272, 0.02, zx))
+    polyD.push(boxG(0.002, 0.01, 0.045, -0.0272, 0.02, zx))
+  }
+  // barrel, gas block, gas tube
+  mid.push(cylG(0.0085, 0.0085, 0.105, 12, 0, 0.02, -0.4275, HPI, 0, 0))
+  dark.push(boxG(0.02, 0.026, 0.024, 0, 0.03, -0.4))
+  mid.push(cylG(0.0028, 0.0028, 0.22, 8, 0, 0.0345, -0.28, HPI, 0, 0))
+  // front sight block on the gas block: tower + post + protective ears
+  dark.push(boxG(0.012, 0.02, 0.012, 0, 0.048, -0.4))
+  light.push(cylG(0.0013, 0.0013, 0.011, 6, 0, 0.062, -0.4))
+  dark.push(boxG(0.003, 0.014, 0.01, 0.0056, 0.06, -0.4))
+  dark.push(boxG(0.003, 0.014, 0.01, -0.0056, 0.06, -0.4))
+  // flash hider (partly under the suppressor) + suppressor (~3.8cm dia) + cap
+  dark.push(cylG(0.01, 0.01, 0.032, 8, 0, 0.02, -0.492, HPI, 0, 0))
+  sup.push(cylG(0.019, 0.019, 0.16, 16, 0, 0.02, -0.58, HPI, 0, 0))
+  dark.push(cylG(0.0192, 0.0192, 0.012, 16, 0, 0.02, -0.655, HPI, 0, 0))
+  light.push(cylG(0.0193, 0.0193, 0.0015, 16, 0, 0.02, -0.6595, HPI, 0, 0))
+  // angled foregrip + ridges
+  polyD.push(boxG(0.022, 0.045, 0.032, 0, -0.048, -0.315, -0.55, 0, 0))
+  polyD.push(boxG(0.024, 0.003, 0.034, 0, -0.036, -0.322, -0.55, 0, 0))
+  polyD.push(boxG(0.024, 0.003, 0.034, 0, -0.052, -0.312, -0.55, 0, 0))
+  // red dot sight: riser, housing frame, front hood, turrets
+  dark.push(boxG(0.032, 0.014, 0.062, 0, 0.0685, -0.06))
+  dark.push(boxG(0.036, 0.004, 0.05, 0, SIGHT_H + 0.016, -0.06))   // top
+  dark.push(boxG(0.036, 0.004, 0.05, 0, SIGHT_H - 0.016, -0.06))   // bottom
+  dark.push(boxG(0.004, 0.036, 0.05, 0.016, SIGHT_H, -0.06))       // right
+  dark.push(boxG(0.004, 0.036, 0.05, -0.016, SIGHT_H, -0.06))      // left
+  mid.push(boxG(0.038, 0.038, 0.006, 0, SIGHT_H, -0.086))          // front hood ring
+  mid.push(cylG(0.006, 0.006, 0.008, 10, 0, SIGHT_H + 0.022, -0.06))            // top turret
+  mid.push(cylG(0.006, 0.006, 0.008, 10, 0.022, SIGHT_H, -0.06, 0, 0, HPI))     // side turret
+  // edge-worn highlight strips (lighter metal on handled edges)
+  light.push(boxG(0.0015, 0.0015, 0.48, 0.018, 0.057, -0.115))
+  light.push(boxG(0.0015, 0.0015, 0.48, -0.018, 0.057, -0.115))
+  light.push(boxG(0.05, 0.0015, 0.0015, 0, -0.0615, -0.062))
+  light.push(boxG(0.048, 0.0012, 0.0012, 0, 0.0558, 0.1345))
+  light.push(boxG(0.0015, 0.06, 0.0015, 0.019, -0.006, 0.344))
+  light.push(boxG(0.0015, 0.06, 0.0015, -0.019, -0.006, 0.344))
+  light.push(boxG(0.0012, 0.0012, 0.054, 0.0235, 0.011, -0.045))
+
+  // picatinny rail slats: one instanced mesh (top run + short bottom run)
+  const slatGeo = new THREE.BoxGeometry(0.038, 0.0055, 0.008)
+  const topSlats = 25, botSlats = 4
+  const slats = new THREE.InstancedMesh(slatGeo, mMid, topSlats + botSlats)
+  {
+    const m4 = new THREE.Matrix4()
+    for (let i = 0; i < topSlats; i++) {
+      m4.setPosition(0, 0.0605, -0.36 + i * 0.02)
+      slats.setMatrixAt(i, m4)
+    }
+    for (let i = 0; i < botSlats; i++) {
+      m4.setPosition(0, -0.0095, -0.355 + i * 0.02)
+      slats.setMatrixAt(topSlats + i, m4)
+    }
+    slats.instanceMatrix.needsUpdate = true
+  }
+  slats.frustumCulled = false
+  gun.add(slats)
+
+  // optic glass: two tinted discs + collimated emissive dot at lens center
+  const lensF = new THREE.Mesh(new THREE.CircleGeometry(0.0145, 24), mLensF)
+  lensF.position.set(0, SIGHT_H, -0.084)
+  lensF.rotation.x = 0.14
+  const lensR = new THREE.Mesh(new THREE.CircleGeometry(0.0135, 24), mLensR)
+  lensR.position.set(0, SIGHT_H, -0.036)
+  const dotMat = new THREE.MeshBasicMaterial({
+    transparent: true, blending: THREE.AdditiveBlending,
+    depthWrite: false, toneMapped: false,
   })
-  const flash = new THREE.Mesh(new THREE.PlaneGeometry(0.14, 0.14), flashMat)
-  flash.position.set(0, 0.01, -0.47)
-  gun.add(flash)
-  const flashLight = new THREE.PointLight('#ffc97a', 0, 8, 2)
+  dotMat.color.setRGB(2.6, 0.28, 0.2)
+  const dot = new THREE.Mesh(new THREE.CircleGeometry(0.0021, 12), dotMat)
+  dot.position.set(0, SIGHT_H, -0.06) // exactly screen-center at full ADS
+  gun.add(lensF, lensR, dot)
+
+  // bolt carrier (visible through the port; blows back on fire, held on empty)
+  const bolt = new THREE.Mesh(new THREE.BoxGeometry(0.004, 0.02, 0.05), mLight)
+  bolt.position.set(0.0235, 0.024, -0.045)
+  gun.add(bolt)
+
+  // ---- curved 30rd magazine (own group so it animates in the reload)
+  const MAG_PIVOT = new THREE.Vector3(0, -0.062, -0.03)
+  const magGroup = new THREE.Group()
+  magGroup.position.copy(MAG_PIVOT)
+  gun.add(magGroup)
+  {
+    const parts = []
+    let py = 0, pz = 0
+    for (let i = 0; i < 4; i++) {
+      const a = 0.12 + i * 0.15
+      const dy = -Math.cos(a), dz = -Math.sin(a)
+      parts.push(boxG(0.031, 0.052, 0.061, 0, py + dy * 0.024, pz + dz * 0.024, a, 0, 0))
+      // side witness ribs
+      parts.push(boxG(0.0335, 0.036, 0.004, 0, py + dy * 0.024, pz + dz * 0.024 - 0.028, a, 0, 0))
+      py += dy * 0.046; pz += dz * 0.046
+    }
+    const aEnd = 0.12 + 3 * 0.15
+    parts.push(boxG(0.037, 0.011, 0.068, 0, py - Math.cos(aEnd) * 0.005, pz - Math.sin(aEnd) * 0.005, aEnd, 0, 0))
+    bake(parts, mMag, magGroup)
+  }
+
+  // ---- right hand (gloved, on grip) — static; trigger finger separate
+  gloveR.push(capG(0.018, -0.05, 0.08, 0.021, -0.098, 0.102, 0.0165))   // palm
+  gloveR.push(capG(0.024, -0.06, 0.088, 0.027, -0.1, 0.112, 0.0135))    // back of hand
+  gloveR.push(capG(0.026, -0.106, 0.118, 0.03, -0.118, 0.135, 0.014))   // wrist
+  const rFingers = [
+    [0.019, -0.062, 0.07, 0.002, -0.057, 0.054, -0.014, -0.062, 0.063, 0.0068, 0.006],
+    [0.02, -0.076, 0.075, 0.003, -0.071, 0.059, -0.013, -0.076, 0.068, 0.0066, 0.0058],
+    [0.02, -0.089, 0.081, 0.005, -0.085, 0.067, -0.01, -0.089, 0.075, 0.0058, 0.005],
+  ]
+  for (const [kx, ky, kz, mx, my, mz, tx, ty, tz, r1, r2] of rFingers) {
+    gloveR.push(capG(kx, ky, kz, mx, my, mz, r1))
+    gloveR.push(capG(mx, my, mz, tx, ty, tz, r2))
+    gloveR.push(sphG(0.0072, kx, ky, kz))
+    gloveR.push(sphG(0.006, mx, my, mz))
+  }
+  gloveR.push(capG(0.013, -0.046, 0.094, -0.006, -0.05, 0.086, 0.0075)) // thumb
+  gloveR.push(sphG(0.0068, -0.006, -0.05, 0.086))
+  sleeveR.push(capG(0.028, -0.112, 0.13, 0.075, -0.185, 0.26, 0.03))
+  sleeveR.push(capG(0.03, -0.12, 0.145, 0.04, -0.135, 0.175, 0.0325))   // cuff bulge
+  bake(gloveR, mGlove, gun)
+  bake(sleeveR, mSleeve, gun)
+
+  // trigger finger: own pivot so it pulls on fire
+  const trigFinger = new THREE.Group()
+  const TK = new THREE.Vector3(0.018, -0.046, 0.064)
+  trigFinger.position.copy(TK)
+  {
+    const parts = []
+    parts.push(capG(0, 0, 0, 0.007 - TK.x, -0.038 - TK.y, 0.044 - TK.z, 0.0068))
+    parts.push(capG(0.007 - TK.x, -0.038 - TK.y, 0.044 - TK.z, 0.002 - TK.x, -0.036 - TK.y, 0.049 - TK.z, 0.0058))
+    parts.push(sphG(0.0068, 0, 0, 0))
+    parts.push(sphG(0.0058, 0.007 - TK.x, -0.038 - TK.y, 0.044 - TK.z))
+    bake(parts, mGlove, trigFinger)
+  }
+  gun.add(trigFinger)
+
+  // ---- left hand + forearm (own group: leaves the gun during reloads)
+  // pivoted at the wrist so reload rotations swing the hand, not the arm arc
+  const HANDL_PIVOT = new THREE.Vector3(-0.022, -0.05, -0.3)
+  const handL = new THREE.Group()
+  handL.position.copy(HANDL_PIVOT)
+  gun.add(handL)
+  {
+    const glove = [], sleeve = []
+    glove.push(capG(-0.019, -0.028, -0.318, -0.021, -0.06, -0.3, 0.016))
+    glove.push(capG(-0.025, -0.03, -0.312, -0.026, -0.056, -0.298, 0.013))
+    glove.push(capG(-0.024, -0.062, -0.296, -0.028, -0.078, -0.282, 0.0135))
+    const lFingers = [
+      [-0.018, -0.03, -0.33, -0.001, -0.026, -0.342, 0.014, -0.03, -0.333, 0.0068, 0.006],
+      [-0.018, -0.041, -0.325, -0.001, -0.037, -0.337, 0.014, -0.041, -0.328, 0.0068, 0.006],
+      [-0.018, -0.052, -0.319, -0.002, -0.048, -0.33, 0.012, -0.052, -0.322, 0.0064, 0.0056],
+      [-0.017, -0.062, -0.313, -0.003, -0.059, -0.322, 0.01, -0.062, -0.315, 0.0054, 0.0048],
+    ]
+    for (const [kx, ky, kz, mx, my, mz, tx, ty, tz, r1, r2] of lFingers) {
+      glove.push(capG(kx, ky, kz, mx, my, mz, r1))
+      glove.push(capG(mx, my, mz, tx, ty, tz, r2))
+      glove.push(sphG(0.007, kx, ky, kz))
+      glove.push(sphG(0.0058, mx, my, mz))
+    }
+    // C-clamp thumb riding the handguard toward the muzzle
+    glove.push(capG(-0.022, -0.022, -0.3, -0.027, -0.01, -0.34, 0.0078))
+    glove.push(sphG(0.0068, -0.027, -0.01, -0.34))
+    sleeve.push(capG(-0.026, -0.076, -0.284, -0.055, -0.185, -0.15, 0.03))
+    sleeve.push(capG(-0.028, -0.09, -0.268, -0.036, -0.12, -0.235, 0.0325))
+    const gm = bake(glove, mGlove, handL)
+    const sm = bake(sleeve, mSleeve, handL)
+    gm.position.copy(HANDL_PIVOT).negate()
+    sm.position.copy(HANDL_PIVOT).negate()
+  }
+
+  // bake the static rifle buckets (one draw call per material)
+  bake(dark, mDark, gun)
+  bake(mid, mMid, gun)
+  bake(light, mLight, gun)
+  bake(poly, mPoly, gun)
+  bake(polyD, mPolyD, gun)
+  bake(sup, mSup, gun)
+
+  // ================= muzzle flash =================
+  const flashMat = new THREE.MeshBasicMaterial({
+    color: '#ffd9a0', map: flashTexture(), transparent: true, opacity: 0,
+    blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide,
+  })
+  const flashGroup = new THREE.Group()
+  flashGroup.position.copy(MUZ)
+  gun.add(flashGroup)
+  const sideGeo = (() => {
+    const a = new THREE.PlaneGeometry(0.2, 0.075)
+    a.rotateY(HPI)
+    a.translate(0, 0, -0.075)
+    const b = new THREE.PlaneGeometry(0.2, 0.075)
+    b.rotateY(HPI)
+    b.rotateZ(HPI)
+    b.translate(0, 0, -0.075)
+    return mergeGeometries([a, b])
+  })()
+  const flashSide = new THREE.Mesh(sideGeo, flashMat)
+  const flashFace = new THREE.Mesh(new THREE.PlaneGeometry(0.16, 0.16), flashMat)
+  flashFace.position.z = -0.012
+  flashSide.frustumCulled = flashFace.frustumCulled = false
+  flashGroup.add(flashSide, flashFace)
+  // lights: world-space point so walls catch the shot, tiny vm light for hands
+  const flashLight = new THREE.PointLight('#ffc27a', 0, 11, 2)
   G.scene.add(flashLight)
+  const vmFlashLight = new THREE.PointLight('#ffcf8e', 0, 1.6, 2)
+  vmFlashLight.position.set(0, 0.03, -0.6)
+  gun.add(vmFlashLight)
 
-  // pose targets
-  const HIP = { pos: new THREE.Vector3(0.16, -0.15, -0.35), rot: new THREE.Euler(0, 0.03, 0) }
-  const ADS = { pos: new THREE.Vector3(0, -0.088, -0.26), rot: new THREE.Euler(0, 0, 0) }
-  const SPRINT = { pos: new THREE.Vector3(0.12, -0.2, -0.32), rot: new THREE.Euler(-0.35, 0.5, 0.15) }
+  // ================= shell casings (pooled, arc right in vm space) ==========
+  const CASINGS = 14
+  const casingMesh = new THREE.InstancedMesh(
+    new THREE.CylinderGeometry(0.0026, 0.0026, 0.012, 6), mBrass, CASINGS)
+  casingMesh.frustumCulled = false
+  G.vmScene.add(casingMesh)
+  const casings = []
+  for (let i = 0; i < CASINGS; i++) {
+    casings.push({
+      on: false, life: 0,
+      pos: new THREE.Vector3(), vel: new THREE.Vector3(),
+      rot: new THREE.Vector3(), rv: new THREE.Vector3(),
+    })
+  }
+  const dummy = new THREE.Object3D()
 
-  let adsFrac = 0, sprintFrac = 0
+  // ================= smoke wisps (pooled planes, muzzle + port) =============
+  const SMOKE = 10
+  const smokeTex = smokeTexture()
+  const smokes = []
+  for (let i = 0; i < SMOKE; i++) {
+    const mat = new THREE.MeshBasicMaterial({
+      map: smokeTex, transparent: true, opacity: 0, depthWrite: false,
+    })
+    const m = new THREE.Mesh(new THREE.PlaneGeometry(0.05, 0.05), mat)
+    m.visible = false
+    m.frustumCulled = false
+    G.vmScene.add(m)
+    smokes.push({ mesh: m, on: false, life: 0, max: 1, vel: new THREE.Vector3(), grow: 1 })
+  }
+  let smokeAlt = 0
+
+  // ================= poses & animation state =================
+  // HIP depth matters: the stock butt sits at gun-local z=+0.344, so the rig
+  // must sit far enough forward (-0.44) that the receiver rear/stock stays
+  // outside the bottom-right frustum corner instead of looming at the near
+  // plane (the "giant ridged block" bug).
+  const HIP = { pos: new THREE.Vector3(0.145, -0.155, -0.44), rot: new THREE.Euler(0, 0.05, 0.015) }
+  const ADS = { pos: new THREE.Vector3(0, -SIGHT_H, -0.26), rot: new THREE.Euler(0, 0, 0) }
+  const SPRINT = { pos: new THREE.Vector3(0.09, -0.19, -0.36), rot: new THREE.Euler(-0.32, 0.55, 0.2) }
+  rig.position.copy(HIP.pos)
+  rig.rotation.copy(HIP.rot)
+
+  let adsT = 0, adsE = 0, sprintFrac = 0
   let swayX = 0, swayY = 0
-  let kick = 0, kickSide = 0
-  let bobT = 0
+  let kick = 0, kickUp = 0, kickSide = 0, kickRoll = 0
+  let bobT = 0, breathT = Math.random() * 10
   let cooldown = 0
-  let reloadT = 0
+  let reloadT = 0, prevReloadT = 0
   let flashT = 0
   let mouseDX = 0, mouseDY = 0
+  let lastShot = -10
+  let trigPull = 0, boltPulse = 0, boltBack = 0
+  let seatK = 0, boltK = 0, landK = 0
+  let lastAdsEmit = -1
+  // damped reload offsets (gun body / left hand / magazine) — damping keeps
+  // reload-cancel and stage joins pop-free
+  const rl = { dip: 0, roll: 0, yaw: 0, pitch: 0, push: 0 }
+  const ho = { x: 0, y: 0, z: 0, rx: 0, rz: 0 }
+  const mo = { x: 0, y: 0, z: 0, rx: 0, rz: 0 }
+
+  const _v1 = new THREE.Vector3()
+  const _v2 = new THREE.Vector3()
+  const _mw = new THREE.Vector3()
+
+  G.events.on('land', ({ force }) => { landK = Math.min(landK + force * 1.6, 0.22) })
+  G.events.on('jump', () => { landK = Math.min(landK + 0.045, 0.22) })
+  G.events.on('gameReset', () => {
+    W.mag = W.magSize
+    W.reserve = 150
+    W.reloading = false
+    W.firing = false
+    W.ads = false
+    reloadT = prevReloadT = 0
+    G.events.emit('ammoChange', { mag: W.mag, reserve: W.reserve })
+  })
+  G.events.on('stateChange', ({ to }) => {
+    // pointer unlock can eat the mouseup — never leave inputs stuck on
+    if (to !== 'playing') { W.firing = false; W.ads = false }
+  })
 
   document.addEventListener('mousemove', (e) => {
     if (document.pointerLockElement === G.renderer.domElement) {
@@ -86,34 +665,77 @@ export function initWeapons(G) {
     if (W.reloading || W.mag === W.magSize || W.reserve <= 0) return
     W.reloading = true
     reloadT = 0
+    prevReloadT = 0
     G.events.emit('reloadStart', { duration: 2.1 })
   }
 
   const ray = new THREE.Raycaster()
   const dirV = new THREE.Vector3()
 
+  function spawnSmoke(lx, ly, lz, vx, vy, vz, scale) {
+    for (const s of smokes) {
+      if (s.on) continue
+      s.on = true
+      s.life = s.max = randRange(0.35, 0.55)
+      s.mesh.visible = true
+      s.mesh.position.set(lx, ly, lz)
+      rig.localToWorld(s.mesh.position)
+      s.vel.set(vx, vy, vz)
+      s.grow = scale
+      s.mesh.scale.setScalar(scale * 0.5)
+      s.mesh.rotation.z = Math.random() * Math.PI * 2
+      return
+    }
+  }
+
+  function spawnCasing() {
+    let slot = null, oldest = 1e9
+    for (const c of casings) {
+      if (!c.on) { slot = c; break }
+      if (c.life < oldest) { oldest = c.life; slot = c }
+    }
+    slot.on = true
+    slot.life = 0.9
+    slot.pos.copy(PORT)
+    rig.localToWorld(slot.pos)
+    slot.vel.set(randRange(0.7, 1.1), randRange(0.5, 0.85), randRange(-0.15, 0.05))
+    slot.vel.applyQuaternion(rig.quaternion)
+    slot.rot.set(Math.random() * 3, Math.random() * 3, Math.random() * 3)
+    slot.rv.set(randRange(-14, 14), randRange(-14, 14), randRange(-10, 10))
+    // world-space event so fx can render long-lived casings if it wants to
+    _v1.copy(slot.pos).applyMatrix4(G.camera.matrixWorld)
+    _v2.setFromMatrixColumn(G.camera.matrixWorld, 0).multiplyScalar(1.3)
+    _v2.y += 0.9
+    G.events.emit('shellEject', { pos: _v1.clone(), vel: _v2.clone() })
+  }
+
   function fire() {
     if (W.mag <= 0) { startReload(); return }
     W.mag--
     G.events.emit('ammoChange', { mag: W.mag, reserve: W.reserve })
 
-    // spread: tight when ADS, wider hip / moving
-    const spread = lerp(0.02, 0.0022, adsFrac) * (1 + G.player.speedFrac * 1.6)
+    // spread: near-zero ADS, wider hip/moving, first-shot accuracy bonus
+    const first = (G.time - lastShot) > 0.28 ? 0.45 : 1
+    const spread = lerp(0.016, 0.0006, adsE) * first *
+      (1 + G.player.speedFrac * lerp(1.5, 0.4, adsE))
+    lastShot = G.time
+
+    G.camera.updateMatrixWorld()
     dirV.set(randRange(-spread, spread), randRange(-spread, spread), -1)
       .unproject(G.camera).sub(G.camera.position).normalize()
 
     ray.set(G.camera.position, dirV)
     ray.far = 400
 
-    // enemies first (hitboxes), then world
     const targets = [...G.world.enemyHitboxes, ...G.world.solids]
     const hits = ray.intersectObjects(targets, false)
-    const muzzleWorld = new THREE.Vector3()
-    flash.getWorldPosition(muzzleWorld)
-    // convert vm-space muzzle to world-ish: use camera pos offset forward
-    muzzleWorld.copy(G.camera.position).addScaledVector(dirV, 0.6)
 
-    G.events.emit('fire', { origin: G.camera.position.clone(), dir: dirV.clone(), muzzleWorld })
+    // tracer origin: actual vm muzzle position pushed through the world camera
+    rig.updateMatrixWorld()
+    _v1.copy(MUZ)
+    gun.localToWorld(_v1)
+    _mw.copy(_v1).applyMatrix4(G.camera.matrixWorld)
+    G.events.emit('fire', { origin: G.camera.position.clone(), dir: dirV.clone(), muzzleWorld: _mw.clone() })
 
     if (hits.length) {
       const h = hits[0]
@@ -134,30 +756,58 @@ export function initWeapons(G) {
       }
     }
 
-    // recoil
-    G.view.recoilPitch += 0.011 * lerp(1, 0.55, adsFrac)
+    // recoil: sharp 2-frame kick back+up with slight rotation
+    G.view.recoilPitch += 0.011 * lerp(1, 0.55, adsE)
     G.view.recoilYaw += randRange(-0.004, 0.004)
     G.view.shake = Math.min(1, G.view.shake + 0.08)
-    kick = 0.05
-    kickSide = randRange(-0.008, 0.008)
-    flashT = 0.045
-    flashLight.position.copy(muzzleWorld)
+    kick = Math.min(kick + 0.03, 0.05)
+    kickUp = Math.min(kickUp + 0.045 * lerp(1, 0.45, adsE), 0.08)
+    kickSide = randRange(-0.006, 0.006)
+    kickRoll = randRange(-0.02, 0.02)
+    trigPull = 1
+    boltPulse = 0.06
+
+    // muzzle flash: random spin/scale, 1-2 frame life, world light
+    flashT = 0.05
+    flashGroup.rotation.z = Math.random() * Math.PI * 2
+    flashFace.rotation.z = Math.random() * Math.PI * 2
+    const fs = randRange(0.75, 1.3)
+    flashSide.scale.set(fs, fs, randRange(0.8, 1.35))
+    flashFace.scale.setScalar(randRange(0.7, 1.2))
+    flashLight.position.copy(_mw)
+    flashLight.intensity = 55
+
+    // smoke: muzzle wisp every shot, port puff every other shot
+    spawnSmoke(MUZ.x, MUZ.y, MUZ.z, randRange(-0.02, 0.02), 0.07, -0.12, 1.1)
+    if ((smokeAlt = 1 - smokeAlt) === 0) {
+      spawnSmoke(PORT.x, PORT.y, PORT.z, 0.22, 0.14, 0.02, 0.7)
+    }
+    spawnCasing()
   }
 
   return {
     update(dt) {
       const playing = G.state === 'playing' && G.player.alive
+      const frozen = !!G.photoFrozen
 
-      // ADS
-      const wantAds = playing && W.ads && !W.reloading && !G.player.sprinting
-      adsFrac = damp(adsFrac, wantAds ? 1 : 0, 13, dt)
-      G.view.adsFrac = adsFrac
-      G.view.fovTarget = lerp(G.view.fovBase, 50, adsFrac)
-      sprintFrac = damp(sprintFrac, G.player.sprinting ? 1 : 0, 10, dt)
+      // --- ADS: 180ms eased timeline (ADS breaks sprint via controller gate)
+      const wantAds = playing && W.ads && !W.reloading
+      adsT = clamp(adsT + (wantAds ? dt : -dt) / 0.18, 0, 1)
+      adsE = smoothT(adsT)
+      G.view.adsFrac = adsE
+      G.view.fovTarget = lerp(G.view.fovBase, 50, adsE)
 
-      // reload
+      // --- sprint blend; firing intent lowers it first (sprint-to-fire, no pop)
+      const wantFire = playing && W.firing && !W.reloading
+      const wantSprint = playing && G.player.sprinting && !wantFire && !wantAds
+      sprintFrac = damp(sprintFrac, wantSprint ? 1 : 0, wantSprint ? 9 : 15, dt)
+
+      // --- reload timeline
       if (W.reloading) {
+        prevReloadT = reloadT
         reloadT += dt
+        if (prevReloadT < 1.5 && reloadT >= 1.5) seatK = 1        // mag seats
+        if (prevReloadT < 1.8 && reloadT >= 1.8) boltK = 1        // bolt drops
         if (reloadT >= 2.1) {
           const need = W.magSize - W.mag
           const take = Math.min(need, W.reserve)
@@ -168,62 +818,194 @@ export function initWeapons(G) {
         }
       }
 
-      // firing
+      // --- firing (gated behind the sprint raise)
       cooldown -= dt
-      if (playing && W.firing && !W.reloading && cooldown <= 0) {
+      if (wantFire && cooldown <= 0 && sprintFrac < 0.35) {
         fire()
         cooldown = 60 / W.rpm
       }
 
-      // --- viewmodel animation
-      bobT += dt * lerp(8, 12, G.player.speedFrac) * (G.player.moving && G.player.onGround ? 1 : 0)
-      const sway = 0.00015 * lerp(1, 0.3, adsFrac)
-      swayX = damp(swayX, clamp(-mouseDX * sway, -0.03, 0.03), 10, dt)
-      swayY = damp(swayY, clamp(-mouseDY * sway, -0.03, 0.03), 10, dt)
+      // --- impulse decay
+      kick = damp(kick, 0, 18, dt)
+      kickUp = damp(kickUp, 0, 16, dt)
+      kickSide = damp(kickSide, 0, 14, dt)
+      kickRoll = damp(kickRoll, 0, 14, dt)
+      trigPull = damp(trigPull, 0, 22, dt)
+      seatK = damp(seatK, 0, 10, dt)
+      boltK = damp(boltK, 0, 12, dt)
+      landK = damp(landK, 0, 7, dt)
+      boltPulse = Math.max(0, boltPulse - dt)
+      flashT -= dt
+      const fA = flashT > 0 ? flashT / 0.05 : 0
+      flashMat.opacity = fA > 0 ? 0.55 + fA * 0.45 : 0
+      flashSide.visible = flashFace.visible = fA > 0
+      flashLight.intensity = fA > 0 ? 55 * fA : 0
+      vmFlashLight.intensity = fA > 0 ? 6 * fA : 0
+
+      // --- bolt position: fire blowback + hold-open on empty / during reload
+      const holdOpen = (W.reloading && reloadT < 1.8) || (!W.reloading && W.mag === 0)
+      boltBack = damp(boltBack, holdOpen ? 1 : 0, 30, dt)
+      const pulse = boltPulse > 0 ? Math.sin(Math.PI * (1 - boltPulse / 0.06)) : 0
+      bolt.position.z = -0.045 + boltBack * 0.022 + pulse * 0.02
+      trigFinger.rotation.x = trigPull * 0.35
+
+      // --- sway / bob / breathing (held still for photo mode)
+      if (!frozen) {
+        breathT += dt
+        bobT += dt * lerp(7.5, 11.5, G.player.speedFrac) *
+          (G.player.moving && G.player.onGround ? 1 : 0) * lerp(1, 1.12, sprintFrac)
+      }
+      const swayAmt = 0.00015 * lerp(1, 0.3, adsE)
+      swayX = damp(swayX, clamp(-mouseDX * swayAmt, -0.035, 0.035), 10, dt)
+      swayY = damp(swayY, clamp(-mouseDY * swayAmt, -0.035, 0.035), 10, dt)
       mouseDX = 0; mouseDY = 0
 
-      kick = damp(kick, 0, 14, dt)
-      kickSide = damp(kickSide, 0, 12, dt)
-      flashT -= dt
-      flashMat.opacity = flashT > 0 ? 0.9 : 0
-      flash.rotation.z = Math.random() * Math.PI
-      flashLight.intensity = flashT > 0 ? 26 : damp(flashLight.intensity, 0, 30, dt)
+      // idle breathing + micro drift
+      const breathY = (Math.sin(breathT * 1.9) * 0.0013 + Math.sin(breathT * 0.9 + 1.3) * 0.0008) *
+        (1 - adsE * 0.75)
+      const driftRX = (Math.sin(breathT * 0.31) * 0.0022 + Math.sin(breathT * 0.53 + 2.1) * 0.0014) * (1 - adsE * 0.8)
+      const driftRY = (Math.sin(breathT * 0.41 + 0.7) * 0.0025 + Math.sin(breathT * 0.23) * 0.0012) * (1 - adsE * 0.8)
 
-      const pose = { pos: new THREE.Vector3(), rot: new THREE.Euler() }
-      // blend hip -> ads
-      pose.pos.lerpVectors(HIP.pos, ADS.pos, adsFrac)
-      pose.rot.set(
-        lerp(HIP.rot.x, ADS.rot.x, adsFrac),
-        lerp(HIP.rot.y, ADS.rot.y, adsFrac),
-        lerp(HIP.rot.z, ADS.rot.z, adsFrac))
-      // blend toward sprint pose
-      pose.pos.lerp(SPRINT.pos, sprintFrac)
-      pose.rot.x = lerp(pose.rot.x, SPRINT.rot.x, sprintFrac)
-      pose.rot.y = lerp(pose.rot.y, SPRINT.rot.y, sprintFrac)
-      pose.rot.z = lerp(pose.rot.z, SPRINT.rot.z, sprintFrac)
-
-      const bobAmp = 0.006 * G.player.speedFrac * lerp(1, 0.2, adsFrac)
+      // figure-8 walk/sprint bob (x at half frequency of y)
+      const bobAmp = 0.008 * G.player.speedFrac * lerp(1, 0.15, adsE) * lerp(1, 1.9, sprintFrac)
       const bx = Math.sin(bobT * 0.5) * bobAmp
-      const by = -Math.abs(Math.sin(bobT)) * bobAmp
+      const by = Math.sin(bobT) * bobAmp * 0.5
+      const bobRoll = Math.sin(bobT * 0.5) * 0.012 * G.player.speedFrac * (1 - adsE)
+      const sprintPump = Math.sin(bobT) * 0.045 * sprintFrac
+      const sprintPushZ = Math.sin(bobT * 0.5) * 0.008 * sprintFrac
 
-      // reload dip
-      let reloadDip = 0, reloadRoll = 0
+      // --- staged reload offsets (targets, then damped application)
+      let tDip = 0, tRoll = 0, tYaw = 0, tPitch = 0, tPush = 0
+      let tHx = 0, tHy = 0, tHz = 0, tHrx = 0, tHrz = 0
+      let tMx = 0, tMy = 0, tMz = 0, tMrx = 0, tMrz = 0
       if (W.reloading) {
-        const t = reloadT / 2.1
-        reloadDip = Math.sin(Math.min(t * Math.PI, Math.PI)) * 0.09
-        reloadRoll = Math.sin(Math.min(t * Math.PI, Math.PI)) * 0.5
+        const t = reloadT
+        // gun tilts in toward the player to expose the magwell
+        const look = smoothT(ph(t, 0, 0.2)) * (1 - smoothT(ph(t, 1.8, 2.05)))
+        tDip = look * 0.035
+        tRoll = look * 0.3
+        tYaw = look * 0.18
+        tPitch = look * 0.1
+        // magazine: out (drop, tumble) -> hidden -> in (rise, seat)
+        let magDrop
+        if (t < 0.6) magDrop = easeInC(ph(t, 0.26, 0.58))
+        else if (t < 1.02) magDrop = 1
+        else magDrop = 1 - easeOutC(ph(t, 1.02, 1.5))
+        tMx = -0.06 * magDrop
+        tMy = -0.4 * magDrop
+        tMz = -0.05 * magDrop
+        tMrx = -0.55 * magDrop
+        tMrz = -0.25 * magDrop
+        // left hand: grabs mag, carries it out and back in, then bolt release
+        const hFollow = smoothT(ph(t, 0.06, 0.24)) * (1 - smoothT(ph(t, 1.5, 1.66)))
+        const hBolt = smoothT(ph(t, 1.52, 1.7)) * (1 - smoothT(ph(t, 1.86, 2.04)))
+        const jab = Math.sin(ph(t, 1.72, 1.82) * Math.PI)
+        tHx = hFollow * (0.008 + tMx) + hBolt * -0.005 + jab * -0.014
+        tHy = hFollow * (-0.07 + tMy) + hBolt * 0.045
+        tHz = hFollow * (0.275 + tMz) + hBolt * 0.34
+        tHrx = hFollow * -0.5 + hBolt * -0.2
+        tHrz = hFollow * 0.3
       }
+      // impulses: mag seat bump + bolt-release rock
+      tDip += seatK * 0.014
+      tPitch += seatK * 0.06 - boltK * 0.055
+      tPush += boltK * -0.009
+      const rlL = 24 // fast but continuous — stage joins and cancels never pop
+      rl.dip = damp(rl.dip, tDip, rlL, dt)
+      rl.roll = damp(rl.roll, tRoll, rlL, dt)
+      rl.yaw = damp(rl.yaw, tYaw, rlL, dt)
+      rl.pitch = damp(rl.pitch, tPitch, rlL, dt)
+      rl.push = damp(rl.push, tPush, rlL, dt)
+      ho.x = damp(ho.x, tHx, rlL, dt)
+      ho.y = damp(ho.y, tHy, rlL, dt)
+      ho.z = damp(ho.z, tHz, rlL, dt)
+      ho.rx = damp(ho.rx, tHrx, rlL, dt)
+      ho.rz = damp(ho.rz, tHrz, rlL, dt)
+      mo.x = damp(mo.x, tMx, rlL, dt)
+      mo.y = damp(mo.y, tMy, rlL, dt)
+      mo.z = damp(mo.z, tMz, rlL, dt)
+      mo.rx = damp(mo.rx, tMrx, rlL, dt)
+      mo.rz = damp(mo.rz, tMrz, rlL, dt)
+
+      magGroup.position.set(MAG_PIVOT.x + mo.x, MAG_PIVOT.y + mo.y, MAG_PIVOT.z + mo.z)
+      magGroup.rotation.set(mo.rx, 0, mo.rz)
+      // sprint shifts the support hand back toward the magwell (already damped
+      // via sprintFrac, so sprint-to-fire transitions stay pop-free)
+      handL.position.set(
+        HANDL_PIVOT.x + ho.x + sprintFrac * 0.012,
+        HANDL_PIVOT.y + ho.y + sprintFrac * 0.008,
+        HANDL_PIVOT.z + ho.z + sprintFrac * 0.05)
+      handL.rotation.set(ho.rx - sprintFrac * 0.14, 0, ho.rz + sprintFrac * 0.1)
+
+      // --- compose the rig pose: hip -> ads -> sprint, plus all the layers
+      let px = lerp(HIP.pos.x, ADS.pos.x, adsE)
+      let py = lerp(HIP.pos.y, ADS.pos.y, adsE)
+      let pz = lerp(HIP.pos.z, ADS.pos.z, adsE)
+      let rx = lerp(HIP.rot.x, ADS.rot.x, adsE)
+      let ry = lerp(HIP.rot.y, ADS.rot.y, adsE)
+      let rz = lerp(HIP.rot.z, ADS.rot.z, adsE)
+      const sf = sprintFrac * (1 - adsE)
+      px = lerp(px, SPRINT.pos.x, sf)
+      py = lerp(py, SPRINT.pos.y, sf)
+      pz = lerp(pz, SPRINT.pos.z, sf)
+      rx = lerp(rx, SPRINT.rot.x, sf)
+      ry = lerp(ry, SPRINT.rot.y, sf)
+      rz = lerp(rz, SPRINT.rot.z, sf)
 
       rig.position.set(
-        pose.pos.x + swayX + bx + kickSide,
-        pose.pos.y + swayY + by - reloadDip,
-        pose.pos.z + kick)
+        px + swayX + bx + kickSide,
+        py + swayY + by + breathY - rl.dip - landK * 0.3,
+        pz + kick + rl.push + sprintPushZ)
       rig.rotation.set(
-        pose.rot.x + swayY * 2 + kick * 1.2 + reloadRoll * 0.3,
-        pose.rot.y + swayX * 2,
-        pose.rot.z + reloadRoll * 0.2)
+        rx + swayY * 1.7 + kickUp + rl.pitch + driftRX + landK * 0.85 + sprintPump,
+        ry + swayX * 1.9 + rl.yaw + driftRY,
+        rz + bobRoll + kickRoll + rl.roll)
 
-      G.events.emit('adsChange', { frac: adsFrac })
+      // red dot: slightly tighter and brighter as it approaches center
+      dot.scale.setScalar(lerp(1.25, 1, adsE))
+
+      // --- casings
+      if (!frozen) {
+        for (let i = 0; i < CASINGS; i++) {
+          const c = casings[i]
+          if (c.on) {
+            c.life -= dt
+            if (c.life <= 0) c.on = false
+            c.vel.y -= 5.5 * dt
+            c.pos.addScaledVector(c.vel, dt)
+            c.rot.addScaledVector(c.rv, dt)
+          }
+          if (c.on) {
+            dummy.position.copy(c.pos)
+            dummy.rotation.set(c.rot.x, c.rot.y, c.rot.z)
+            dummy.scale.setScalar(1)
+          } else {
+            dummy.position.set(0, -10, 0)
+            dummy.scale.setScalar(0.0001)
+          }
+          dummy.updateMatrix()
+          casingMesh.setMatrixAt(i, dummy.matrix)
+        }
+        casingMesh.instanceMatrix.needsUpdate = true
+
+        // --- smoke wisps
+        for (const s of smokes) {
+          if (!s.on) continue
+          s.life -= dt
+          if (s.life <= 0) { s.on = false; s.mesh.visible = false; continue }
+          const k = s.life / s.max
+          s.mesh.position.addScaledVector(s.vel, dt)
+          s.vel.y += 0.25 * dt
+          s.mesh.scale.setScalar(s.grow * (0.5 + (1 - k) * 1.7))
+          s.mesh.material.opacity = 0.32 * k * k
+        }
+      }
+
+      // emit only on actual change (no per-frame allocation at steady state)
+      if (Math.abs(adsE - lastAdsEmit) > 0.001) {
+        lastAdsEmit = adsE
+        G.events.emit('adsChange', { frac: adsE })
+      }
     },
   }
 }

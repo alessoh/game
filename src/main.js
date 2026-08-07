@@ -14,6 +14,7 @@ import { initAudio } from './audio/audio.js'
 import { initHud } from './ui/hud.js'
 import { initMenus } from './ui/menus.js'
 import { initGame } from './game.js'
+import { initBriefing } from './core/briefing.js'
 import { initDebug } from './debug.js'
 
 const params = new URLSearchParams(location.search)
@@ -55,6 +56,7 @@ const modules = [
   initHud(G),
   initMenus(G),
   initGame(G),
+  initBriefing(G),
   initDebug(G),
 ]
 

@@ -1,8 +1,9 @@
 import * as THREE from 'three'
 import { clamp, damp, lerp } from '../core/utils.js'
 
-// First-person controller: pointer lock, WASD, sprint, crouch, jump,
-// capsule-vs-AABB collision, head bob, FOV handling, recoil composition.
+// First-person controller: pointer lock, WASD, sprint (ramped), crouch,
+// tactical slide, jump/land impacts, capsule-vs-AABB collision with step-up,
+// figure-8 head bob + breathing sway, view roll, FOV handling, recoil decay.
 export function initController(G) {
   const P = {
     pos: new THREE.Vector3(0, 0, 0), // feet position
@@ -33,11 +34,13 @@ export function initController(G) {
 
   const keys = {}
   const canvas = G.renderer.domElement
+  let crouchQueued = false // edge-trigger for slide detection
 
   window.addEventListener('keydown', (e) => {
     if (e.repeat) return
     keys[e.code] = true
     if (e.code === 'KeyC') P.crouchToggle = !P.crouchToggle
+    if (e.code === 'KeyC' || e.code === 'ControlLeft') crouchQueued = true
   })
   window.addEventListener('keyup', (e) => { keys[e.code] = false })
   window.addEventListener('blur', () => { for (const k in keys) keys[k] = false })
@@ -61,59 +64,83 @@ export function initController(G) {
     P.pitch = clamp(P.pitch, -Math.PI / 2 + 0.02, Math.PI / 2 - 0.02)
   })
 
-  // --- movement tuning (CoD-like: fast, snappy, slight air control)
+  // --- movement tuning (CoD-like: heavy but responsive, no ice-skating)
   const WALK = 4.6, SPRINT = 7.0, CROUCH = 2.4
-  const ACCEL = 55, AIR_ACCEL = 9, FRICTION = 11
+  const ACCEL = 70, AIR_ACCEL = 10
+  const FRICTION_IDLE = 13   // no input: plant feet fast
+  const FRICTION_MOVE = 8    // steering: keep slight momentum
   const JUMP_V = 5.2, GRAVITY = 15.5
+  const STEP_H = 0.42        // step-up onto crates/sandbags
+  const SLIDE_V = 8.3        // slide launch speed
+  const SLIDE_MAX_T = 0.9
 
   const fwd = new THREE.Vector3(), right = new THREE.Vector3(), wish = new THREE.Vector3()
+  const hv = new THREE.Vector3() // scratch: horizontal velocity
+  const pushN = new THREE.Vector3() // scratch: collision normal
 
   function collide(pos, r, h) {
-    // resolve against AABB colliders; returns onGround
+    // resolve capsule (feet..feet+h, radius r) against AABBs; returns onGround.
+    // Iterated so corner/multi-box contacts converge without jitter.
     let onGround = false
-    for (const c of G.world.colliders) {
-      // vertical overlap of capsule (feet..head) with box
-      if (pos.y + h < c.min.y || pos.y > c.max.y) continue
-      const cx = clamp(pos.x, c.min.x, c.max.x)
-      const cz = clamp(pos.z, c.min.z, c.max.z)
-      const dx = pos.x - cx, dz = pos.z - cz
-      const d2 = dx * dx + dz * dz
-      if (d2 < r * r) {
-        // standing on top?
-        const footIn = pos.y - c.max.y
-        if (footIn > -0.45 && P.vel.y <= 0 && pos.y >= c.max.y - 0.45) {
+    for (let iter = 0; iter < 3; iter++) {
+      let any = false
+      for (const c of G.world.colliders) {
+        if (pos.y + h <= c.min.y || pos.y >= c.max.y) continue
+        const cx = clamp(pos.x, c.min.x, c.max.x)
+        const cz = clamp(pos.z, c.min.z, c.max.z)
+        const dx = pos.x - cx, dz = pos.z - cz
+        const d2 = dx * dx + dz * dz
+        if (d2 >= r * r) continue
+        any = true
+        // land on / step up onto the top face (feet near top, not moving up)
+        const topPen = c.max.y - pos.y
+        if (topPen <= STEP_H && P.vel.y <= 0.01) {
           pos.y = c.max.y
-          P.vel.y = 0
+          if (P.vel.y < 0) P.vel.y = 0
           onGround = true
           continue
         }
-        // push out horizontally
-        const d = Math.sqrt(d2) || 0.0001
-        const push = (r - d)
-        if (d2 > 0.000001) {
+        // head bump: box bottom clipped from below while inside its footprint
+        if (d2 < 1e-8 && pos.y < c.min.y) {
+          pos.y = c.min.y - h
+          if (P.vel.y > 0) P.vel.y = 0
+          continue
+        }
+        if (d2 > 1e-8) {
+          // push out along the closest-point normal (face or corner)
+          const d = Math.sqrt(d2)
+          const push = r - d
           pos.x += (dx / d) * push
           pos.z += (dz / d) * push
+          // kill only the velocity component going into the wall (slide along)
+          pushN.set(dx / d, 0, dz / d)
+          const into = P.vel.dot(pushN)
+          if (into < 0) P.vel.addScaledVector(pushN, -into)
         } else {
-          // center inside box: push along smallest axis
+          // center inside footprint: push out along smallest horizontal axis
           const px = Math.min(pos.x - c.min.x + r, c.max.x - pos.x + r)
           const pz = Math.min(pos.z - c.min.z + r, c.max.z - pos.z + r)
           if (px < pz) pos.x += (pos.x - (c.min.x + c.max.x) / 2 > 0 ? px : -px)
           else pos.z += (pos.z - (c.min.z + c.max.z) / 2 > 0 ? pz : -pz)
         }
-        // wall hit kills horizontal velocity into the wall
-        const n = new THREE.Vector3(dx / d, 0, dz / d)
-        const into = P.vel.dot(n)
-        if (into < 0) P.vel.addScaledVector(n, -into)
       }
+      if (!any) break
     }
     // ground plane
     if (pos.y <= 0) { pos.y = 0; if (P.vel.y < 0) P.vel.y = 0; onGround = true }
     return onGround
   }
 
-  let bobT = 0
+  // animation / feel state
+  let bobT = 0, bobAmpSmooth = 0
+  let breathT = 0, shakeT = 0
   let landBob = 0, wasGround = true
-  let crouchFrac = 0
+  let crouchFrac = 0, crouchRamp = 0
+  let sprintRamp = 0
+  let roll = 0
+  let fovKick = 0
+  let stepSmooth = 0 // absorbs step-up snaps so the camera glides
+  let sliding = false, slideT = 0, slideFrac = 0
 
   return {
     update(dt) {
@@ -122,90 +149,197 @@ export function initController(G) {
       const inputActive = G.state === 'playing' && P.alive
       const f = (keys.KeyW ? 1 : 0) - (keys.KeyS ? 1 : 0)
       const s = (keys.KeyD ? 1 : 0) - (keys.KeyA ? 1 : 0)
+      const frozen = !!G.photoFrozen
 
-      P.crouched = inputActive && (keys.ControlLeft || keys.KeyC === true || P.crouchToggle) && P.onGround
-      P.sprinting = inputActive && keys.ShiftLeft && f > 0 && !P.crouched && G.view.adsFrac < 0.3
+      if (!frozen) {
+        const hSpeedPrev = Math.hypot(P.vel.x, P.vel.z)
 
-      fwd.set(-Math.sin(P.yaw), 0, -Math.cos(P.yaw))
-      right.set(Math.cos(P.yaw), 0, -Math.sin(P.yaw))
-      wish.set(0, 0, 0)
-      if (inputActive) {
-        wish.addScaledVector(fwd, f).addScaledVector(right, s)
-        if (wish.lengthSq() > 1) wish.normalize()
-      }
-
-      const targetSpeed = P.crouched ? CROUCH : (P.sprinting ? SPRINT : WALK)
-
-      // horizontal velocity
-      const hv = new THREE.Vector3(P.vel.x, 0, P.vel.z)
-      if (P.onGround) {
-        // friction
-        const sp = hv.length()
-        if (sp > 0) {
-          const drop = sp * FRICTION * dt
-          hv.multiplyScalar(Math.max(sp - drop, 0) / sp)
+        // --- tactical slide trigger: crouch pressed while sprinting at speed
+        if (crouchQueued && inputActive && !sliding && P.onGround &&
+            sprintRamp > 0.4 && hSpeedPrev > WALK + 0.4 && f > 0) {
+          sliding = true
+          slideT = 0
+          // launch along current motion, boosted
+          hv.set(P.vel.x, 0, P.vel.z)
+          if (hv.lengthSq() > 0.01) hv.normalize()
+          else hv.set(-Math.sin(P.yaw), 0, -Math.cos(P.yaw))
+          const v0 = Math.min(Math.max(hSpeedPrev * 1.12, SLIDE_V), SLIDE_V + 0.5)
+          P.vel.x = hv.x * v0; P.vel.z = hv.z * v0
+          fovKick += 3.2
+          G.events.emit('slide', { speed: v0 })
         }
-        hv.addScaledVector(wish, ACCEL * dt)
-        if (hv.length() > targetSpeed) hv.setLength(targetSpeed)
-      } else {
-        hv.addScaledVector(wish, AIR_ACCEL * dt)
-        if (hv.length() > SPRINT) hv.setLength(SPRINT)
-      }
-      P.vel.x = hv.x; P.vel.z = hv.z
+        crouchQueued = false
 
-      if (inputActive && keys.Space && P.onGround) {
-        P.vel.y = JUMP_V
-        P.onGround = false
-        G.events.emit('jump')
-      }
-      P.vel.y -= GRAVITY * dt
+        const crouchHeld = inputActive && (keys.ControlLeft || P.crouchToggle)
+        P.crouched = (sliding || crouchHeld) && P.onGround
+        const wantSprint = inputActive && keys.ShiftLeft && f > 0 && !P.crouched &&
+          G.view.adsFrac < 0.3 && !sliding
+        // sprint ramps in over ~150ms, drops out faster
+        sprintRamp = clamp(sprintRamp + (wantSprint ? dt / 0.15 : -dt / 0.1), 0, 1)
+        P.sprinting = wantSprint
 
-      P.pos.addScaledVector(P.vel, dt)
-      const groundNow = collide(P.pos, P.radius, P.crouched ? 1.2 : P.height)
-      P.onGround = groundNow
-      if (groundNow && !wasGround) {
-        landBob = clamp(-P.velLandY * 0.02, 0.02, 0.14)
-        G.events.emit('land', { force: landBob })
-      }
-      P.velLandY = P.vel.y
-      wasGround = groundNow
+        fwd.set(-Math.sin(P.yaw), 0, -Math.cos(P.yaw))
+        right.set(Math.cos(P.yaw), 0, -Math.sin(P.yaw))
+        wish.set(0, 0, 0)
+        if (inputActive && !sliding) {
+          wish.addScaledVector(fwd, f).addScaledVector(right, s)
+          if (wish.lengthSq() > 1) wish.normalize()
+        }
 
-      const hSpeed = Math.hypot(P.vel.x, P.vel.z)
-      P.moving = hSpeed > 0.5
-      P.speedFrac = clamp(hSpeed / SPRINT, 0, 1)
+        const sprintEase = sprintRamp * sprintRamp * (3 - 2 * sprintRamp)
+        const targetSpeed = P.crouched ? CROUCH : lerp(WALK, SPRINT, sprintEase)
+
+        // --- horizontal velocity
+        hv.set(P.vel.x, 0, P.vel.z)
+        if (sliding) {
+          slideT += dt
+          // friction ramps out: glide first, dig in at the end (~2m total)
+          const rampT = clamp(slideT / 0.75, 0, 1)
+          const fr = lerp(1.8, 10, rampT * rampT * (3 - 2 * rampT))
+          const sp = hv.length()
+          if (sp > 0 && P.onGround) {
+            hv.multiplyScalar(Math.max(sp - sp * fr * dt, 0) / sp)
+          }
+          // slight steer while sliding
+          if (inputActive) {
+            wish.set(0, 0, 0).addScaledVector(right, s)
+            hv.addScaledVector(wish, 5 * dt)
+          }
+          if (slideT > SLIDE_MAX_T || hv.length() < 1.6) sliding = false
+        } else if (P.onGround) {
+          const sp = hv.length()
+          if (sp > 0) {
+            // heavier stop when feet plant (no input) — no ice-skating
+            const fr = wish.lengthSq() > 0.01 ? FRICTION_MOVE : FRICTION_IDLE
+            hv.multiplyScalar(Math.max(sp - sp * fr * dt, 0) / sp)
+          }
+          // extra brake when reversing direction: snappy strafe response
+          const into = hv.dot(wish)
+          if (into < 0) hv.addScaledVector(wish, -into * 6 * dt)
+          hv.addScaledVector(wish, ACCEL * dt)
+          const len = hv.length()
+          if (len > targetSpeed) {
+            // above cap (e.g. slide exit): bleed down smoothly, don't clamp hard
+            hv.setLength(Math.max(targetSpeed, len - 22 * dt))
+          }
+        } else {
+          const before = hv.length()
+          hv.addScaledVector(wish, AIR_ACCEL * dt)
+          const cap = Math.max(SPRINT, before) // keep slide-jump momentum
+          if (hv.length() > cap) hv.setLength(cap)
+        }
+        P.vel.x = hv.x; P.vel.z = hv.z
+
+        if (inputActive && keys.Space && P.onGround) {
+          if (sliding) sliding = false // slide-jump keeps momentum via air cap
+          P.vel.y = JUMP_V
+          P.onGround = false
+          G.events.emit('jump')
+        }
+        P.vel.y -= GRAVITY * dt
+
+        const fallSpeed = Math.max(0, -P.vel.y) // impact speed if we land now
+        const yBefore = P.pos.y
+        P.pos.addScaledVector(P.vel, dt)
+        const groundNow = collide(P.pos, P.radius, P.crouched ? 1.2 : P.height)
+        // absorb step-up snap so the camera glides up stairs/crates
+        if (groundNow && wasGround) {
+          const stepDelta = P.pos.y - yBefore
+          if (stepDelta > 0.03) stepSmooth = Math.min(stepSmooth + stepDelta, STEP_H)
+        }
+        P.onGround = groundNow
+        if (groundNow && !wasGround) {
+          // landing impact scales with fall speed
+          landBob = clamp(fallSpeed * 0.019, 0.03, 0.17)
+          fovKick -= clamp(fallSpeed * 0.32, 0.8, 4.5) // tiny punch-in pulse
+          if (fallSpeed > 8) {
+            G.view.shake = Math.min(1, G.view.shake + (fallSpeed - 8) * 0.05)
+          }
+          G.events.emit('land', { force: landBob })
+        }
+        wasGround = groundNow
+        if (!P.onGround) sliding = false
+
+        const hSpeed = Math.hypot(P.vel.x, P.vel.z)
+        P.moving = hSpeed > 0.5
+        P.speedFrac = clamp(hSpeed / SPRINT, 0, 1)
+      }
+
+      const adt = frozen ? 0 : dt // freeze all camera animation for photo mode
+
+      // recoil/shake decay must run even when another module drives the camera
+      // (menus set G.cameraOverride) so residual impulses never carry into the
+      // next deploy. Impulse lands instantly (weapons adds), recovery is a
+      // smooth exponential with a linear drain so it settles fully.
+      G.view.recoilPitch = damp(G.view.recoilPitch, 0, 7.5, adt)
+      G.view.recoilPitch -= Math.sign(G.view.recoilPitch) *
+        Math.min(Math.abs(G.view.recoilPitch), 0.25 * adt)
+      G.view.recoilYaw = damp(G.view.recoilYaw, 0, 9.5, adt)
+      G.view.recoilYaw -= Math.sign(G.view.recoilYaw) *
+        Math.min(Math.abs(G.view.recoilYaw), 0.2 * adt)
+      G.view.shake = Math.max(0, G.view.shake - adt * 2.4)
 
       // --- camera composition (skipped when another module drives the camera,
       // e.g. the main-menu orbit cam sets G.cameraOverride = true)
       if (G.cameraOverride) return
-      crouchFrac = damp(crouchFrac, P.crouched ? 1 : 0, 12, dt)
-      const eyeY = lerp(P.eyeHeight, 1.12, crouchFrac)
 
-      bobT += dt * lerp(7.5, 11.5, P.speedFrac) * (P.moving && P.onGround ? 1 : 0)
-      const bobAmp = 0.021 * P.speedFrac * G.view.bobScale * lerp(1, 0.25, G.view.adsFrac)
-      const bobY = Math.abs(Math.sin(bobT)) * bobAmp
-      const bobX = Math.sin(bobT * 0.5) * bobAmp * 1.1
-      landBob = damp(landBob, 0, 7, dt)
+      // crouch: ~120ms eased transition (slide sinks lower)
+      crouchRamp = clamp(crouchRamp + (P.crouched ? adt / 0.12 : -adt / 0.12), 0, 1)
+      crouchFrac = crouchRamp * crouchRamp * (3 - 2 * crouchRamp)
+      slideFrac = damp(slideFrac, sliding ? 1 : 0, 14, adt)
+      const eyeY = lerp(lerp(P.eyeHeight, 1.12, crouchFrac), 0.92, slideFrac)
 
-      // recoil decay
-      G.view.recoilPitch = damp(G.view.recoilPitch, 0, 9, dt)
-      G.view.recoilYaw = damp(G.view.recoilYaw, 0, 9, dt)
-      G.view.shake = Math.max(0, G.view.shake - dt * 2.2)
+      // head bob: figure-8, sprint cadence faster + punchier than walk
+      const sprintBlend = sprintRamp * P.speedFrac
+      const cadence = P.crouched ? 6.2 : lerp(8.1, 11.7, sprintBlend)
+      const gate = P.moving && P.onGround && !sliding ? 1 : 0
+      bobT += adt * cadence * gate
+      const ampWant = gate *
+        (P.crouched ? 0.011 : lerp(0.017, 0.028, sprintBlend)) *
+        P.speedFrac * G.view.bobScale * lerp(1, 0.22, G.view.adsFrac)
+      bobAmpSmooth = damp(bobAmpSmooth, ampWant, 10, adt)
+      const bobX = Math.sin(bobT) * bobAmpSmooth * lerp(1.15, 0.85, sprintBlend)
+      const bobY = Math.sin(bobT * 2) * bobAmpSmooth * 0.6 // double freq = figure-8
+      landBob = damp(landBob, 0, 7, adt)
+      stepSmooth = damp(stepSmooth, 0, 16, adt)
+
+      // breathing sway: only when still, gone when ADS
+      breathT += adt
+      const idle = (1 - clamp(P.speedFrac * 3, 0, 1)) * (1 - G.view.adsFrac)
+      const breathY = Math.sin(breathT * 1.9) * 0.0042 * idle
+      const breathPitch = Math.sin(breathT * 1.9 + 0.7) * 0.0011 * idle
+
+      shakeT += adt
       const sh = G.view.shake * G.view.shake
-      const shakeX = (Math.sin(G.time * 91) + Math.sin(G.time * 47)) * 0.004 * sh
-      const shakeY = (Math.cos(G.time * 83) + Math.sin(G.time * 59)) * 0.004 * sh
+      const shakeX = (Math.sin(shakeT * 91) + Math.sin(shakeT * 47)) * 0.004 * sh
+      const shakeY = (Math.cos(shakeT * 83) + Math.sin(shakeT * 59)) * 0.004 * sh
+
+      // view roll: lean into strafes (~0.6°), harder into the slide
+      const rollWant =
+        s * -0.0105 * (inputActive ? 1 : 0) * lerp(1, 0.35, G.view.adsFrac) +
+        slideFrac * -0.05 +
+        Math.sin(bobT) * 0.0032 * P.speedFrac
+      roll = damp(roll, rollWant, 12, adt)
 
       const cam = G.camera
-      cam.position.set(P.pos.x + bobX * Math.cos(P.yaw), P.pos.y + eyeY + bobY - landBob, P.pos.z + bobX * -Math.sin(P.yaw))
+      cam.position.set(
+        P.pos.x + bobX * Math.cos(P.yaw),
+        P.pos.y + eyeY + bobY + breathY - landBob - stepSmooth,
+        P.pos.z + bobX * -Math.sin(P.yaw),
+      )
       cam.rotation.set(
-        P.pitch + G.view.recoilPitch + shakeY,
+        P.pitch + G.view.recoilPitch + shakeY + breathPitch - landBob * 0.55,
         P.yaw + G.view.recoilYaw + shakeX,
-        Math.sin(bobT * 0.5) * 0.0035 * P.speedFrac + s * -0.008,
+        roll,
       )
 
-      // FOV: sprint widens, ADS narrows (weapons sets fovTarget)
-      const sprintFov = P.sprinting ? 8 : 0
-      const want = (G.view.fovTarget + sprintFov)
-      cam.fov = damp(cam.fov, want, 14, dt)
+      // FOV: sprint widens (ramped), slide kicks wider, landings punch in,
+      // ADS narrows (weapons sets fovTarget)
+      fovKick = damp(fovKick, 0, 8, adt)
+      const sprintFov = 8 * (sprintRamp * sprintRamp * (3 - 2 * sprintRamp)) *
+        (1 - G.view.adsFrac)
+      const want = G.view.fovTarget + sprintFov + slideFrac * 4 + fovKick
+      cam.fov = damp(cam.fov, want, 14, adt || dt)
       cam.updateProjectionMatrix()
 
       // keep viewmodel camera in sync rotation-wise (weapons positions the rig)
