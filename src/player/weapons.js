@@ -278,8 +278,28 @@ export function initWeapons(G) {
     rpm: 750,
     dmgBody: 26, dmgHead: 65,
     ads: false,
+    reserveMax: 240,
   }
   G.weapons = W
+
+  // --- ammo economy. A run used to have exactly 180 rounds and no way to
+  // get more, so the gun ran dry around wave 2-3. Each kill now scavenges a
+  // few rounds and every wave clear tops the reserve back up to the starting
+  // load, capped at reserveMax.
+  const START_RESERVE = 150
+  const KILL_AMMO = 12
+  W.addReserve = (n) => {
+    const add = Math.max(0, Math.min(n, W.reserveMax - W.reserve))
+    if (add <= 0) return 0
+    W.reserve += add
+    G.events.emit('ammoChange', { mag: W.mag, reserve: W.reserve })
+    G.events.emit('ammoPickup', { amount: add, reserve: W.reserve })
+    return add
+  }
+  G.events.on('enemyKilled', () => { W.addReserve(KILL_AMMO) })
+  G.events.on('waveClear', () => {
+    W.addReserve(Math.max(0, START_RESERVE - W.reserve))
+  })
 
   // --- viewmodel lighting: warm sun key (sun sits front-right in the sky),
   //     cool sky fill from the left, subtle warm rim from behind the barrel.
@@ -875,7 +895,7 @@ export function initWeapons(G) {
   G.events.on('jump', () => { landK = Math.min(landK + 0.045, 0.22) })
   G.events.on('gameReset', () => {
     W.mag = W.magSize
-    W.reserve = 150
+    W.reserve = START_RESERVE
     W.reloading = false
     W.firing = false
     W.ads = false
@@ -954,8 +974,18 @@ export function initWeapons(G) {
     G.events.emit('shellEject', { pos: _v1.clone(), vel: _v2.clone() })
   }
 
+  // empty magazine: reload if there is reserve, otherwise a dry-fire click
+  // (throttled so holding the trigger clicks like a real empty rifle)
+  let lastDry = -10
   function fire() {
-    if (W.mag <= 0) { startReload(); return }
+    if (W.mag <= 0) {
+      if (W.reserve > 0) startReload()
+      else if (G.time - lastDry > 0.28) {
+        lastDry = G.time
+        G.events.emit('dryFire')
+      }
+      return
+    }
     W.mag--
     G.events.emit('ammoChange', { mag: W.mag, reserve: W.reserve })
 

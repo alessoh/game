@@ -78,6 +78,11 @@ export function initHud(G) {
       #ammo.rel #rbar { opacity: 1; }
       #ammo.low #mag { color: var(--amber); animation: lowPulse 0.7s step-end infinite; }
       #ammo.empty #mag { color: var(--red); animation: lowPulse 0.5s step-end infinite; }
+      #ammo.dry #res { color: var(--red); }
+      #ammo-hint { position: absolute; left: 50%; top: calc(50% + 46px); transform: translateX(-50%);
+        font-size: 12px; letter-spacing: 0.3em; color: var(--red); opacity: 0; transition: opacity 0.15s;
+        text-shadow: 0 1px 2px rgba(0,0,0,0.8); white-space: nowrap; }
+      #ammo-hint.show { opacity: 1; }
       @keyframes lowPulse { 50% { opacity: 0.45; } }
 
       /* ---- state chips ---- */
@@ -218,6 +223,7 @@ export function initHud(G) {
       <div id="wave-sub"></div>
     </div>
     <div id="regen">+</div>
+    <div id="ammo-hint"></div>
     <div id="chips">
       <div class="chip" id="chip-sprint">SPRINT</div>
       <div class="chip" id="chip-crouch">CROUCH</div>
@@ -237,6 +243,7 @@ export function initHud(G) {
   const xhT = $('#xh-t'), xhB = $('#xh-b'), xhL = $('#xh-l'), xhR = $('#xh-r')
   const blood = $('#blood'), lowhp = $('#lowhp'), regen = $('#regen')
   const ammo = $('#ammo'), magEl = $('#mag'), resEl = $('#res'), rfill = $('#rfill')
+  const ammoHint = $('#ammo-hint')
   const scoreEl = $('#score'), feed = $('#killfeed')
   const tape = $('#tape'), pipsWrap = $('#pips'), bearingEl = $('#bearing')
   const objA = $('#obj-a'), objB = $('#obj-b')
@@ -476,6 +483,14 @@ export function initHud(G) {
     resEl.textContent = '/ ' + reserve
     ammo.classList.toggle('empty', mag === 0)
     ammo.classList.toggle('low', mag > 0 && mag <= 8)
+    ammo.classList.toggle('dry', reserve === 0)
+    const hint = mag === 0 ? (reserve > 0 ? 'RELOAD' : 'NO AMMO') : ''
+    ammoHint.textContent = hint
+    ammoHint.classList.toggle('show', hint !== '')
+  })
+
+  G.events.on('ammoPickup', ({ amount }) => {
+    if (amount > 0) popup('+' + amount + ' AMMO', false)
   })
 
   G.events.on('enemyHit', ({ part }) => {

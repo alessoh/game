@@ -21,11 +21,8 @@ export function initGame(G) {
     G.player.vel.set(0, 0, 0)
     G.player.yaw = 0 // face -Z, into the arena
     G.player.pitch = 0
-    G.weapons.mag = G.weapons.magSize
-    G.weapons.reserve = 150
     G.enemies.clear()
-    G.events.emit('gameReset')
-    G.events.emit('ammoChange', { mag: G.weapons.mag, reserve: G.weapons.reserve })
+    G.events.emit('gameReset') // weapons refills mag + reserve and emits ammoChange
     G.events.emit('scoreChange', { score: 0 })
   }
 

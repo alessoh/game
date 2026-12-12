@@ -25,7 +25,7 @@ into another module's file.
 | `G.world.coverPoints` | `V3[]` | set by map, used by AI |
 | `G.player` | see controller | `pos`(feet) `vel yaw pitch health alive onGround crouched sprinting moving speedFrac` |
 | `G.view` | see controller | `fovBase fovTarget recoilPitch recoilYaw adsFrac shake bobScale` |
-| `G.weapons` | see weapons | `mag magSize reserve firing reloading ads` |
+| `G.weapons` | see weapons | `mag magSize reserve reserveMax firing reloading ads`, `addReserve(n)` |
 | `G.enemies` | `{list, spawnWave(n), clear()}` | AI roster |
 | `G.run` | `{wave kills score}` | current run stats |
 | `G.audio` | `{ctx, master, setVolume(v)}` | WebAudio graph root |
@@ -55,6 +55,8 @@ content to scenes in init. Wire cross-module reactions through events.
 | `playerHit` | `{dmg, fromDir, from}` | enemies |
 | `playerDied` | — | game |
 | `ammoChange` | `{mag, reserve}` | weapons |
+| `ammoPickup` | `{amount, reserve}` | weapons (kill scavenge / wave-clear top-up) |
+| `dryFire` | — | weapons (trigger pulled with mag and reserve empty) |
 | `reloadStart` / `reloadEnd` | `{duration}` / `{}` | weapons |
 | `adsChange` | `{frac}` | weapons |
 | `waveStart` / `waveClear` | `{n}` | game |
