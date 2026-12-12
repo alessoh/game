@@ -1064,11 +1064,19 @@ export function initWeapons(G) {
       }
 
       // --- firing (gated behind the sprint raise)
+      // Cooldown ACCUMULATES (+= interval) instead of resetting, and more than
+      // one round may fire in a long frame, so the rifle really is 750 rpm at
+      // any frame rate (the old reset gave ~720 at 60/144 fps and 600 at 30).
+      // Time is never banked while the trigger is up or the gun is blocked.
       cooldown -= dt
-      if (wantFire && cooldown <= 0 && sprintFrac < 0.35) {
-        fire()
-        cooldown = 60 / W.rpm
+      if (wantFire && sprintFrac < 0.35) {
+        for (let n = 0; cooldown <= 0 && n < 4; n++) {
+          fire()
+          cooldown += 60 / W.rpm
+          if (W.mag <= 0 || W.reloading) break
+        }
       }
+      if (!wantFire || sprintFrac >= 0.35 || W.reloading) cooldown = Math.max(cooldown, 0)
 
       // --- impulse decay
       kick = damp(kick, 0, 18, dt)
