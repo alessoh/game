@@ -341,6 +341,7 @@ export function initMenus(G) {
       G.settings.quality = b.dataset.q
       markQuality()
       saveSettings()
+      G.events.emit('qualityChange', { quality: G.settings.quality })
     }
   }
   bobIn.onchange = () => {

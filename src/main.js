@@ -16,6 +16,7 @@ import { initMenus } from './ui/menus.js'
 import { initGame } from './game.js'
 import { initBriefing } from './core/briefing.js'
 import { initDebug } from './debug.js'
+import { initQuality } from './core/quality.js'
 
 const params = new URLSearchParams(location.search)
 
@@ -74,6 +75,7 @@ function frame(now = performance.now()) {
 // postfx must init after all scene content exists
 G.postfxModule = initPostFX(G)
 modules.push(G.postfxModule)
+modules.push(initQuality(G)) // needs the composer + passes to exist
 
 // expose a single-frame render for photo mode
 G.renderLoop = () => {
