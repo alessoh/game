@@ -1,3 +1,4 @@
+import { hfovToVfov, vfovToHfov } from '../core/utils.js'
 // Main menu, pause menu, death screen, settings drawer, deploy sequence.
 // Owns its DOM + CSS. While the game is in the 'menu' state this module also
 // drives a slow cinematic camera over the map via G.cameraOverride.
@@ -208,8 +209,8 @@ export function initMenus(G) {
         <input type="range" class="clickable" id="opt-vol" min="0" max="1" step="0.05" value="0.6">
         <span class="rv" id="opt-vol-v">0.60</span></div>
       <div class="row"><span class="rl">Field of View</span>
-        <input type="range" class="clickable" id="opt-fov" min="90" max="110" step="1" value="95">
-        <span class="rv" id="opt-fov-v">—</span></div>
+        <input type="range" class="clickable" id="opt-fov" min="80" max="120" step="1" value="107">
+        <span class="rv" id="opt-fov-v">107</span></div>
       <div class="row"><span class="rl">Quality</span>
         <div class="seg" id="opt-quality">
           <button class="clickable" data-q="low">LOW</button>
@@ -258,7 +259,13 @@ export function initMenus(G) {
 
   // ---------------- settings: load / persist
   const LSKEY = 'ashfall.settings.v1'
-  let fovSet = null // only written to G.view.fovBase once the player touches it
+  // fovSet is HORIZONTAL degrees at 16:9 (what the slider shows); G.view.fovBase
+  // is the camera's VERTICAL fov. null = untouched, keep the default 75 vertical
+  // (~107 horizontal). Older saves stored 90-110 that were applied as vertical
+  // (a 121-134 degree fish-eye); they are re-read as horizontal on purpose.
+  let fovSet = null
+  const FOV_MIN = 80, FOV_MAX = 120
+  const applyFov = (h) => { G.view.fovBase = hfovToVfov(h) }
 
   function saveSettings() {
     try {
@@ -283,8 +290,8 @@ export function initMenus(G) {
     }
     if (s.quality === 'low' || s.quality === 'medium' || s.quality === 'high') G.settings.quality = s.quality
     if (typeof s.fov === 'number') {
-      fovSet = clamp(s.fov, 90, 110)
-      G.view.fovBase = fovSet
+      fovSet = clamp(Math.round(s.fov), FOV_MIN, FOV_MAX)
+      applyFov(fovSet)
     }
     if (typeof s.bob === 'boolean') G.view.bobScale = s.bob ? 1 : 0
   }
@@ -296,7 +303,11 @@ export function initMenus(G) {
   $('#opt-sens-v').textContent = G.settings.sensitivity.toFixed(2)
   volIn.value = G.settings.volume
   $('#opt-vol-v').textContent = G.settings.volume.toFixed(2)
-  if (fovSet !== null) { fovIn.value = fovSet; $('#opt-fov-v').textContent = String(fovSet) }
+  {
+    const h = fovSet ?? Math.round(vfovToHfov(G.view.fovBase))
+    fovIn.value = h
+    $('#opt-fov-v').textContent = String(h)
+  }
   bobIn.checked = G.view.bobScale > 0.5
   const qualBtns = $('#opt-quality').querySelectorAll('button')
   function markQuality() {
@@ -317,8 +328,8 @@ export function initMenus(G) {
     saveSettings()
   }
   fovIn.oninput = (e) => {
-    fovSet = clamp(parseFloat(e.target.value), 90, 110)
-    G.view.fovBase = fovSet
+    fovSet = clamp(parseFloat(e.target.value), FOV_MIN, FOV_MAX)
+    applyFov(fovSet)
     $('#opt-fov-v').textContent = String(fovSet)
     saveSettings()
   }
