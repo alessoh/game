@@ -914,6 +914,8 @@ export function initWeapons(G) {
   })
   window.addEventListener('mousedown', (e) => {
     if (G.state !== 'playing') return
+    // the click that (re)acquires pointer lock must not also fire a shot
+    if (document.pointerLockElement !== G.renderer.domElement && !G.photoMode) return
     if (e.button === 0) W.firing = true
     if (e.button === 2) W.ads = true
   })

@@ -67,6 +67,8 @@ export function initMenus(G) {
 
       .build { position: absolute; left: 32px; bottom: 26px; z-index: 2; font-size: 10px; letter-spacing: 3px;
         color: var(--faint); }
+      .lock-hint { margin-top: 14px; font-size: 10px; letter-spacing: 2.5px; color: #e0a060; opacity: 0; transition: opacity 0.2s; }
+      .lock-hint.show { opacity: 1; }
       .hint { position: absolute; right: 32px; bottom: 26px; z-index: 2; font-size: 10px; letter-spacing: 2.5px;
         color: var(--faint); text-transform: uppercase; }
 
@@ -181,6 +183,7 @@ export function initMenus(G) {
         <button class="mi primary clickable" id="btn-resume"><span class="acc"></span>Resume</button>
         <button class="mi clickable" id="btn-settings2"><span class="acc"></span>Settings</button>
         <button class="mi clickable" id="btn-quit"><span class="acc"></span>Main Menu</button>
+        <div class="lock-hint mono" id="lock-hint">CLICK RESUME TO RE-ENGAGE THE MOUSE</div>
       </div>
     </div>
 
@@ -488,6 +491,8 @@ export function initMenus(G) {
   // ---------------- buttons
   $('#btn-deploy').onclick = () => { startDeploy() }
   $('#btn-resume').onclick = () => G.setState('playing')
+  const lockHint = $('#lock-hint')
+  G.events.on('pointerlockFailed', () => lockHint.classList.add('show'))
   $('#btn-retry').onclick = () => { begin() }
   const quit = () => G.setState('menu')
   $('#btn-quit').onclick = quit
@@ -496,8 +501,9 @@ export function initMenus(G) {
   window.addEventListener('keydown', (e) => {
     if (e.code !== 'Escape') return
     if (settingsOpen) { closeSettings(); return }
+    // Esc only pauses. Resuming needs a click: an Esc keypress is not a user
+    // gesture, so the browser would refuse the pointer lock.
     if (G.state === 'playing') G.setState('paused')
-    else if (G.state === 'paused') G.setState('playing')
   })
 
   G.events.on('stateChange', ({ to }) => {
@@ -507,11 +513,8 @@ export function initMenus(G) {
       deploying = false
       deployEl.classList.remove('active')
       G.cameraOverride = false
-      if (!G.photoMode) {
-        // may reject (e.g. transient activation expired) — the controller's
-        // canvas click handler re-locks on the next click, so swallow it
-        try { G.renderer.domElement.requestPointerLock?.()?.catch?.(() => {}) } catch (e) { /* ignore */ }
-      }
+      lockHint.classList.remove('show')
+      // pointer lock is requested by the controller on entering 'playing'
     } else if (to === 'menu') {
       show('menu')
       closeSettings()

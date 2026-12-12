@@ -59,16 +59,39 @@ export function initController(G) {
   window.addEventListener('keyup', (e) => { keys[e.code] = false })
   window.addEventListener('blur', () => { for (const k in keys) keys[k] = false })
 
+  // Invariant: 'playing' implies pointer lock (outside photo mode / automated
+  // test browsers). Entering 'playing' requests the lock; if the browser
+  // refuses (Chrome blocks re-locking for ~1s after the user leaves with Esc,
+  // and an Esc keypress is not a user gesture) we drop straight back to
+  // 'paused' instead of running the fight with a dead mouse.
+  const lockExempt = () => G.photoMode || navigator.webdriver
+  let unlockedT = 0
+  function lockFailed() {
+    if (G.state !== 'playing' || lockExempt()) return
+    if (document.pointerLockElement === canvas) return
+    G.setState('paused')
+    G.events.emit('pointerlockFailed')
+  }
+  function requestLock() {
+    if (document.pointerLockElement === canvas) return
+    try {
+      const p = canvas.requestPointerLock()
+      if (p && p.catch) p.catch(lockFailed)
+    } catch (e) { lockFailed() }
+  }
+  G.events.on('stateChange', ({ to }) => {
+    unlockedT = 0
+    if (to === 'playing' && !lockExempt()) requestLock()
+  })
   canvas.addEventListener('click', () => {
-    if (G.state === 'playing' && document.pointerLockElement !== canvas) {
-      canvas.requestPointerLock()
-    }
+    if (G.state === 'playing' && document.pointerLockElement !== canvas) requestLock()
   })
   document.addEventListener('pointerlockchange', () => {
     const locked = document.pointerLockElement === canvas
     G.events.emit('pointerlock', { locked })
     if (!locked && G.state === 'playing' && !G.photoMode) G.setState('paused')
   })
+  document.addEventListener('pointerlockerror', lockFailed)
   document.addEventListener('mousemove', (e) => {
     if (document.pointerLockElement !== canvas) return
     if (G.state !== 'playing') return
@@ -158,6 +181,13 @@ export function initController(G) {
 
   return {
     update(dt) {
+      // watchdog for browsers whose requestPointerLock returns no promise
+      // (wall-clock, since dt is clamped and a hitch must not delay it)
+      if (G.state === 'playing' && !lockExempt() && document.pointerLockElement !== canvas) {
+        if (!unlockedT) unlockedT = performance.now()
+        else if (performance.now() - unlockedT > 600) lockFailed()
+      } else unlockedT = 0
+
       if (G.state !== 'playing' || !P.alive) { P.moving = false; P.speedFrac = 0 }
 
       const inputActive = G.state === 'playing' && P.alive

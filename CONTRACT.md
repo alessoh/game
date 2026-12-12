@@ -46,6 +46,7 @@ content to scenes in init. Wire cross-module reactions through events.
 | `gameReset` | — | game (clears run) |
 | `resize` | `{w, h}` | renderer |
 | `pointerlock` | `{locked}` | controller |
+| `pointerlockFailed` | — | controller (browser refused the lock; state forced back to 'paused') |
 | `jump` / `land` | `—` / `{force}` | controller |
 | `fire` | `{origin, dir, muzzleWorld}` | weapons (player shot) |
 | `hit` | `{point, normal, object, surface}` | weapons (world impact) |
