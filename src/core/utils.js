@@ -16,3 +16,13 @@ export function mulberry32(seed) {
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296
   }
 }
+
+// Field of view. Players think in horizontal FOV ("90-110" in every shooter's
+// settings menu); three.js PerspectiveCamera.fov is VERTICAL. The setting is
+// defined as horizontal FOV on a 16:9 screen, so the vertical value is the same
+// on every display and wider screens simply see more (Hor+).
+const FOV_REF_ASPECT = 16 / 9
+export const hfovToVfov = (h, aspect = FOV_REF_ASPECT) =>
+  2 * Math.atan(Math.tan(h * Math.PI / 360) / aspect) * 180 / Math.PI
+export const vfovToHfov = (v, aspect = FOV_REF_ASPECT) =>
+  2 * Math.atan(Math.tan(v * Math.PI / 360) * aspect) * 180 / Math.PI

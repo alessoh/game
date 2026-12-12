@@ -1070,7 +1070,9 @@ export function initWeapons(G) {
       adsT = clamp(adsT + (wantAds ? dt : -dt) / 0.18, 0, 1)
       adsE = smoothT(adsT)
       G.view.adsFrac = adsE
-      G.view.fovTarget = lerp(G.view.fovBase, 50, adsE)
+      // ADS zoom is relative (50/75 = the original 1.5x) so it still zooms at
+      // any FOV setting
+      G.view.fovTarget = lerp(G.view.fovBase, G.view.fovBase * (50 / 75), adsE)
 
       // --- sprint blend; firing intent lowers it first (sprint-to-fire, no pop)
       const wantFire = playing && W.firing && !W.reloading
