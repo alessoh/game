@@ -415,6 +415,7 @@ export function initPostFX(G) {
           }
         }
       }
+      if (G.postfx.glareAllowed === false) intensity = 0 // LOW quality
       sunGlare.uniforms.uIntensity.value = intensity
       sunGlare.enabled = intensity > 0.002
     },

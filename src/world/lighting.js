@@ -155,7 +155,8 @@ export function initLighting(G) {
   // ------------------------------------------- texel-snapped shadow follow
   // Quantize the shadow camera target to shadow-texel-sized steps in light
   // space, so shadow edges don't shimmer as the player moves.
-  const texel = (S * 2) / 4096
+  // read live: the Quality setting changes the shadow map size at runtime
+  const texel = () => (S * 2) / sun.shadow.mapSize.x
   const lookM = new THREE.Matrix4().lookAt(
     dir, new THREE.Vector3(0, 0, 0), new THREE.Vector3(0, 1, 0))
   const lightQ = new THREE.Quaternion().setFromRotationMatrix(lookM)
@@ -167,8 +168,9 @@ export function initLighting(G) {
       const p = G.player?.pos
       if (p) {
         tmp.set(p.x, 0, p.z).applyQuaternion(lightQInv)
-        tmp.x = Math.round(tmp.x / texel) * texel
-        tmp.y = Math.round(tmp.y / texel) * texel
+        const tx = texel()
+        tmp.x = Math.round(tmp.x / tx) * tx
+        tmp.y = Math.round(tmp.y / tx) * tx
         tmp.applyQuaternion(lightQ)
         sun.target.position.copy(tmp)
         sun.position.copy(dir).multiplyScalar(SUN_DIST).add(sun.target.position)

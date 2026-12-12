@@ -347,6 +347,30 @@ export function initEnemies(G) {
     })
   })()
 
+  // Hit proxies: an invisible box per hit part, sized to the render mesh's
+  // bounding box and parented to it so it follows every animated bone. Rifle
+  // rays used to test the full baked soldier geometry (hundreds of triangles
+  // per part); a box is 12 triangles, and invisible meshes are never drawn
+  // (the Raycaster ignores .visible). Box geometry is cached per source
+  // geometry, so every soldier of a variant shares it.
+  const hitMat = new THREE.MeshBasicMaterial({ visible: false })
+  const proxyGeo = new Map()
+  function hitProxy(mesh) {
+    let g = proxyGeo.get(mesh.geometry)
+    if (!g) {
+      mesh.geometry.computeBoundingBox()
+      const bb = mesh.geometry.boundingBox
+      const sz = bb.getSize(new THREE.Vector3())
+      const c = bb.getCenter(new THREE.Vector3())
+      g = new THREE.BoxGeometry(sz.x, sz.y, sz.z).translate(c.x, c.y, c.z)
+      proxyGeo.set(mesh.geometry, g)
+    }
+    const m = new THREE.Mesh(g, hitMat)
+    m.visible = false
+    mesh.add(m)
+    return m
+  }
+
   function makeSoldier(vi, pack, hat) {
     const S = geoSets[vi]
     const root = new THREE.Group()
@@ -382,8 +406,8 @@ export function initEnemies(G) {
       root, pelvis, torso, headG, helmetMesh, arms, muzzle, contact,
       hipL, hipR, kneeL, kneeR,
       meshes: [pelvisMesh, torsoMesh, headMesh, helmetMesh, armsMesh, ulL, ulR, llL, llR],
-      hitHead: [headMesh, helmetMesh],
-      hitBody: [pelvisMesh, torsoMesh, ulL, ulR, llL, llR],
+      hitHead: [headMesh, helmetMesh].map(hitProxy),
+      hitBody: [pelvisMesh, torsoMesh, ulL, ulR, llL, llR].map(hitProxy),
     }
   }
 
