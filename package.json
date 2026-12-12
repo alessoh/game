@@ -14,7 +14,12 @@
   },
   "license": "MIT",
   "dependencies": {
-    "three": "^0.185.1",
-    "vite": "^6.4.3"
+    "three": "^0.185.1"
+  },
+  "devDependencies": {
+    "vite": "^6.4.6"
+  },
+  "engines": {
+    "node": ">=20"
   }
 }
