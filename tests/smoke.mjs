@@ -92,11 +92,13 @@ try {
     out.drawCalls = info.render.calls
     info.autoReset = true
     // 20 simulated seconds of combat (player kept alive)
+    const start = G.enemies.list.map((e) => [e, e.root.position.x, e.root.position.z])
     G.postfxModule.render = () => {}
     for (let i = 0; i < 60 * 20; i++) { G.player.health = 100; G.renderLoop() }
     G.postfxModule.render = render
     out.stateAfter = G.state
-    out.enemiesMoved = G.enemies.list.some((e) => e.speed > 0.05 || !e.alive)
+    // furthest any soldier travelled from where it spawned
+    out.maxTravel = Math.max(0, ...start.map(([e, x, z]) => Math.hypot(e.root.position.x - x, e.root.position.z - z)))
     out.hud = !!document.getElementById('ammo')
     return out
   })
@@ -105,7 +107,7 @@ try {
   check(r.wave === 1 && r.enemies > 0, `wave 1 spawns soldiers (wave=${r.wave}, enemies=${r.enemies})`)
   check(r.drawCalls > 0 && r.drawCalls <= DRAW_CALL_BUDGET, `draw calls ${r.drawCalls} <= ${DRAW_CALL_BUDGET}`)
   check(r.stateAfter === 'playing', `still playing after 20s of combat (state=${r.stateAfter})`)
-  check(r.enemiesMoved, 'soldiers move')
+  check(r.maxTravel > 2, `soldiers move (furthest travelled ${r.maxTravel.toFixed(1)}m)`)
   check(r.hud, 'HUD is mounted')
   check(pageErrors.length === 0, `no page errors${pageErrors.length ? ': ' + pageErrors.slice(0, 3).join(' | ') : ''}`)
 } catch (e) {
