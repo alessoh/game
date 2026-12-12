@@ -376,6 +376,24 @@ export function initAudio(G) {
     if (head) tone({ t: t + 0.01, out, freq: 2800, peak: 0.045, attack: 0.002, decay: 0.11 }) // tiny ring
   }
 
+  // empty-chamber click: dry hammer tick + small spring rattle
+  function dryClick() {
+    const t = ctx.currentTime
+    const out = chainOut({ pan: 0.15 })
+    out.gain.value = 1
+    tone({ t, out, type: 'square', freq: 2300, freqEnd: 1400, peak: 0.06, attack: 0.001, decay: 0.012 })
+    nHit({ t: t + 0.003, out, type: 'bandpass', freq: 3200, peak: 0.12, attack: 0.001, decay: 0.03, rate: rnd(0.95, 1.05) })
+  }
+
+  // ammo scavenged: soft double tick, quieter than the hitmarker
+  function ammoTick() {
+    const t = ctx.currentTime
+    const out = chainOut({})
+    out.gain.value = 1
+    tone({ t, out, type: 'triangle', freq: 1500, peak: 0.035, attack: 0.001, decay: 0.03 })
+    tone({ t: t + 0.06, out, type: 'triangle', freq: 1900, peak: 0.03, attack: 0.001, decay: 0.03 })
+  }
+
   function fleshThwack(point) {
     const { pan, dist } = spat(point)
     const roll = 1 / (1 + dist * 0.05)
@@ -716,6 +734,8 @@ export function initAudio(G) {
   })
 
   G.events.on('reloadStart', ({ duration }) => reloadFoley(duration || 2.1))
+  G.events.on('dryFire', () => dryClick())
+  G.events.on('ammoPickup', () => ammoTick())
   G.events.on('jump', () => rustle(0.05, 0.1))
   G.events.on('land', ({ force }) => landThump(force ?? 0.06))
   G.events.on('slide', () => slideScrape()) // controller may emit; harmless if not
