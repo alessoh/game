@@ -33,6 +33,9 @@ try {
   if (!url) await startServer()
   browser = await chromium.launch({
     executablePath: process.env.SMOKE_CHROME || undefined, // optional system Chrome
+    // full Chromium in new-headless mode: the default headless shell has no
+    // usable WebGL, so the renderer never comes up
+    channel: process.env.SMOKE_CHROME ? undefined : 'chromium',
     args: ['--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist'],
   })
   const page = await browser.newPage({ viewport: { width: 1280, height: 720 } })
@@ -45,7 +48,20 @@ try {
 
   const t0 = Date.now()
   await page.goto(url, { waitUntil: 'load' })
-  await page.waitForFunction(() => window.__G && window.__G.time > 0.2, null, { timeout: 240_000 })
+  const gl = await page.evaluate(() => {
+    const c = document.createElement('canvas').getContext('webgl2')
+    if (!c) return null
+    const d = c.getExtension('WEBGL_debug_renderer_info')
+    return d ? c.getParameter(d.UNMASKED_RENDERER_WEBGL) : 'webgl2'
+  })
+  check(!!gl, `WebGL 2 available (${gl})`)
+  if (!gl) throw new Error('no WebGL 2 in this browser')
+  try {
+    await page.waitForFunction(() => window.__G && window.__G.time > 0.2, null, { timeout: 300_000 })
+  } catch (e) {
+    console.log('page errors so far:', pageErrors)
+    throw e
+  }
   check(true, `boots (${((Date.now() - t0) / 1000).toFixed(1)}s under software WebGL)`)
 
   const r = await page.evaluate(async () => {
