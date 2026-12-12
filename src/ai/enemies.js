@@ -1,6 +1,7 @@
 import * as THREE from 'three'
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js'
 import { randRange, clamp, damp, lerp } from '../core/utils.js'
+import { createNav } from './nav.js'
 
 // Enemy soldiers: articulated primitive humanoids (1.78m, ~7.5 heads) with
 // gear silhouettes, procedural locomotion/combat animation, and cover-based AI.
@@ -599,6 +600,11 @@ export function initEnemies(G) {
     const spawns = G.world.enemySpawns
     if (!spawns || !spawns.length) return
     computeArenaBound()
+    // the map's colliders are static, so the nav grid is built once, lazily
+    if (!nav || nav.bound !== arenaBound) {
+      nav = createNav(G.world.colliders, arenaBound)
+      nav.bound = arenaBound
+    }
     for (let i = 0; i < count; i++) {
       const base = spawns[i % spawns.length]
       const pos = base.clone()
@@ -655,6 +661,38 @@ export function initEnemies(G) {
   // Play-area bound derived from the map's own data (spawns + cover), so the
   // AI never assumes a wall layout the environment module may change.
   let arenaBound = 43
+  let nav = null
+
+  // Next steering direction toward `goal` along a grid path. Walks straight
+  // when the goal is in the open; otherwise follows cached A* waypoints,
+  // re-planning every ~0.7s or when the goal moves more than 2m. Returns
+  // null when no path exists, so the caller keeps its old local steering.
+  const _dir = { x: 0, z: 0 }
+  function navStep(e, ep, goal, dt) {
+    if (!nav) return null
+    if (nav.walkable(ep.x, ep.z, goal.x, goal.z)) {
+      e.path = null
+      const dx = goal.x - ep.x, dz = goal.z - ep.z, l = Math.hypot(dx, dz) || 1
+      _dir.x = dx / l; _dir.z = dz / l
+      return _dir
+    }
+    e.pathT = (e.pathT || 0) - dt
+    const moved = e.pathGoal ? Math.hypot(goal.x - e.pathGoal.x, goal.z - e.pathGoal.z) : 1e9
+    if (!e.path || e.pathT <= 0 || moved > 2) {
+      e.path = nav.findPath(ep.x, ep.z, goal.x, goal.z)
+      e.pathI = 0
+      e.pathT = 0.6 + Math.random() * 0.25 // staggered so squads don't re-plan on one frame
+      e.pathGoal = { x: goal.x, z: goal.z }
+    }
+    const path = e.path
+    if (!path) return null
+    while (e.pathI < path.length - 1 &&
+      Math.hypot(path[e.pathI].x - ep.x, path[e.pathI].z - ep.z) < 0.6) e.pathI++
+    const w = path[e.pathI]
+    const dx = w.x - ep.x, dz = w.z - ep.z, l = Math.hypot(dx, dz) || 1
+    _dir.x = dx / l; _dir.z = dz / l
+    return _dir
+  }
   function computeArenaBound() {
     let m = 24
     for (const p of G.world.enemySpawns || []) m = Math.max(m, Math.abs(p.x), Math.abs(p.z))
@@ -951,6 +989,7 @@ export function initEnemies(G) {
         let wantSpeed = 0, wantAim = false, wantCrouch = false
         let moveX = 0, moveZ = 0
         let faceYaw = e.root.rotation.y
+        let goal = null // set by states that travel to a point (path-planned below)
 
         switch (e.state) {
           case 'toCover': {
@@ -963,6 +1002,7 @@ export function initEnemies(G) {
               moveX = tx / td; moveZ = tz / td
               wantSpeed = td > 3 ? RUN : WALK   // short sprints between cover
               faceYaw = Math.atan2(moveX, moveZ)
+              goal = e.targetPos
             }
             if (dist < 8 || e.stateT > 8) { e.state = 'engage'; e.stateT = 0 }
             break
@@ -1003,6 +1043,7 @@ export function initEnemies(G) {
             moveX = tx / td; moveZ = tz / td
             wantSpeed = RUN * 0.92
             faceYaw = Math.atan2(moveX, moveZ)
+            goal = e.targetPos
             if ((dist < 12 && e.seen) || e.stateT > 12) { e.state = 'engage'; e.stateT = 0 }
             break
           }
@@ -1024,6 +1065,7 @@ export function initEnemies(G) {
             if (!e.seen && e.stateT > 2.5) {
               moveX = dirPX; moveZ = dirPZ
               wantSpeed = RUN * 0.8
+              goal = pp // hunt the player around buildings, not into them
             }
             // caught in the open with the player's sights on us: drop low
             if (e.suppressT > 0 && dist > 9) {
@@ -1036,6 +1078,15 @@ export function initEnemies(G) {
             break
           }
         }
+
+        // --- path planning: route around buildings toward the goal
+        if (goal && wantSpeed > 0.01) {
+          const d = navStep(e, ep, goal, dt)
+          if (d) {
+            moveX = d.x; moveZ = d.z
+            if (e.state === 'toCover' || e.state === 'flankMove') faceYaw = Math.atan2(moveX, moveZ)
+          }
+        } else e.path = null
 
         // --- stagger from being shot
         e.staggerT -= dt
