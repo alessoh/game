@@ -71,6 +71,11 @@ export function initHud(G) {
       #rfill { height: 100%; width: 0%; background: var(--amber); }
       #ammo.rel #rbar { opacity: 1; }
       #ammo.low #mag { color: var(--amber); animation: lowPulse 0.7s step-end infinite; }
+      #radio { position: absolute; left: 50%; bottom: 120px; transform: translateX(-50%); max-width: 640px;
+        text-align: center; font-size: 13px; letter-spacing: 0.08em; line-height: 1.5; color: #f1e6d2;
+        text-shadow: 0 1px 3px rgba(0,0,0,0.9); opacity: 0; transition: opacity 0.4s; }
+      #radio.show { opacity: 1; }
+      #radio .rtag { color: #e0a060; letter-spacing: 0.2em; font-size: 11px; }
       #ammo.empty #mag { color: var(--red); animation: lowPulse 0.5s step-end infinite; }
       @keyframes lowPulse { 50% { opacity: 0.45; } }
 
@@ -211,6 +216,7 @@ export function initHud(G) {
       <div id="wave-sub"></div>
     </div>
     <div id="regen">+</div>
+    <div id="radio"><span class="rtag">OVERLORD //</span> <span id="radio-text"></span></div>
     <div id="chips">
       <div class="chip" id="chip-sprint">SPRINT</div>
       <div class="chip" id="chip-crouch">CROUCH</div>
@@ -518,6 +524,16 @@ export function initHud(G) {
     }
     if (best) fireTimes.set(best, G.time)
   })
+
+  const radio = $('#radio'), radioText = $('#radio-text')
+  let radioTimer = 0
+  G.events.on('radio', ({ text }) => {
+    radioText.textContent = String(text).toUpperCase()
+    radio.classList.add('show')
+    clearTimeout(radioTimer)
+    radioTimer = setTimeout(() => radio.classList.remove('show'), 7000)
+  })
+  G.events.on('gameReset', () => { clearTimeout(radioTimer); radio.classList.remove('show') })
 
   G.events.on('scoreChange', ({ score }) => { scoreEl.textContent = score.toLocaleString('en-US') })
 
