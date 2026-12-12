@@ -40,7 +40,7 @@ FPS loop with modern-military feel:
 |---|---|
 | WASD | Move |
 | Shift | Sprint |
-| Ctrl / C (while sprinting) | Slide / crouch |
+| C | Crouch (toggle); slide while sprinting |
 | Space | Jump |
 | Mouse 1 | Fire |
 | Mouse 2 | Aim down sight |

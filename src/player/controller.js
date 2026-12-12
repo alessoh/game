@@ -36,11 +36,25 @@ export function initController(G) {
   const canvas = G.renderer.domElement
   let crouchQueued = false // edge-trigger for slide detection
 
+  // Crouch / slide is C only. Left Ctrl used to be bound too, but a slide is
+  // crouch-while-sprinting-forward, i.e. Ctrl+W, which the browser treats as
+  // "close tab" (pointer lock does not stop it outside fullscreen). Ctrl+S/D/A
+  // while strafing also fired save / bookmark / select-all.
+  // C while sprinting forward at speed = slide (stand back up after);
+  // otherwise C toggles crouch.
   window.addEventListener('keydown', (e) => {
     if (e.repeat) return
     keys[e.code] = true
-    if (e.code === 'KeyC') P.crouchToggle = !P.crouchToggle
-    if (e.code === 'KeyC' || e.code === 'ControlLeft') crouchQueued = true
+    if (e.code === 'KeyC') crouchQueued = true // resolved in update()
+  })
+  G.events.on('gameReset', () => { P.crouchToggle = false })
+
+  // Leave guard: closing or reloading the tab mid-run asks for confirmation.
+  window.addEventListener('beforeunload', (e) => {
+    if (G.state === 'playing' || G.state === 'paused') {
+      e.preventDefault()
+      e.returnValue = ''
+    }
   })
   window.addEventListener('keyup', (e) => { keys[e.code] = false })
   window.addEventListener('blur', () => { for (const k in keys) keys[k] = false })
@@ -167,10 +181,12 @@ export function initController(G) {
           P.vel.x = hv.x * v0; P.vel.z = hv.z * v0
           fovKick += 3.2
           G.events.emit('slide', { speed: v0 })
+        } else if (crouchQueued && inputActive && !sliding) {
+          P.crouchToggle = !P.crouchToggle // not fast enough to slide: crouch
         }
         crouchQueued = false
 
-        const crouchHeld = inputActive && (keys.ControlLeft || P.crouchToggle)
+        const crouchHeld = inputActive && P.crouchToggle
         P.crouched = (sliding || crouchHeld) && P.onGround
         const wantSprint = inputActive && keys.ShiftLeft && f > 0 && !P.crouched &&
           G.view.adsFrac < 0.3 && !sliding
