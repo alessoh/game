@@ -5,13 +5,8 @@ campaign — built entirely with **Three.js**, zero downloaded assets. Every
 texture is generated procedurally in-browser, every sound is synthesized with
 WebAudio, and the whole game ships as a static Vite build.
 
-**Play:** [ashfall-fps.vercel.app](https://ashfall-fps.vercel.app) ·
+**Play:** [ashfall-theta.vercel.app](https://ashfall-theta.vercel.app) ·
 **Engine:** Three.js r185 · **Bundle:** ~247KB gzipped
-
-> **Note:** the Vercel project currently has *Vercel Authentication* enabled, so
-> the link asks for a login. Turn it off at **Vercel → project `ashfall` →
-> Settings → Deployment Protection → Vercel Authentication → Disabled** to make
-> it publicly playable.
 
 ## The game
 
@@ -48,6 +43,9 @@ FPS loop with modern-military feel:
 | Esc | Pause |
 
 ## Development
+
+Requires Node 20 or newer. Every pull request is built by GitHub Actions
+(`.github/workflows/ci.yml`).
 
 ```bash
 npm install
