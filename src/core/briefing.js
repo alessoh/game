@@ -9,6 +9,12 @@ const CANNED = [
   'LAST TRANSMISSION FROM SECTOR 7 WENT DARK AT DAWN. YOU ARE THE RESPONSE. ELIMINATE ALL HOSTILES.',
 ]
 
+// `vite build --mode artifact` (npm run build:artifact) is the self-contained
+// build for hosts with no /api, such as a Claude artifact: it never calls the
+// endpoint and reads only the built-in lines below. The default build (Vercel)
+// is unchanged.
+const OFFLINE = import.meta.env.MODE === 'artifact'
+
 export function initBriefing(G) {
   const cache = new Map() // wave -> Promise<string>, one request per wave per session
   G.getBriefing = (wave = 1) => {
@@ -17,6 +23,7 @@ export function initBriefing(G) {
     return cache.get(wave)
   }
   async function fetchBriefing(wave) {
+    if (OFFLINE) return CANNED[(wave - 1) % CANNED.length]
     try {
       const ctl = new AbortController()
       const t = setTimeout(() => ctl.abort(), 2500)

@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build",
+    "build:artifact": "vite build --mode artifact --outDir dist-artifact",
     "preview": "vite preview",
     "test:smoke": "node tests/smoke.mjs"
   },
