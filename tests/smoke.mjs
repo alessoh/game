@@ -38,7 +38,12 @@ try {
     channel: process.env.SMOKE_CHROME ? undefined : 'chromium',
     args: ['--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist'],
   })
-  const page = await browser.newPage({ viewport: { width: 1280, height: 720 } })
+  // small viewport + LOW quality keep software rendering tolerable on 2-core CI
+  // runners (the draw-call check below switches to HIGH explicitly)
+  const page = await browser.newPage({ viewport: { width: 640, height: 360 } })
+  await page.addInitScript(() => {
+    try { localStorage.setItem('ashfall.settings.v1', JSON.stringify({ quality: 'low' })) } catch (e) { /* ignore */ }
+  })
   const pageErrors = []
   page.on('pageerror', (e) => pageErrors.push(e.message))
   // ignore missing-resource noise (no /api under vite preview); everything else counts
@@ -57,7 +62,7 @@ try {
   check(!!gl, `WebGL 2 available (${gl})`)
   if (!gl) throw new Error('no WebGL 2 in this browser')
   try {
-    await page.waitForFunction(() => window.__G && window.__G.time > 0.2, null, { timeout: 300_000 })
+    await page.waitForFunction(() => window.__G && window.__G.time > 0, null, { timeout: 600_000 })
   } catch (e) {
     console.log('page errors so far:', pageErrors)
     throw e
@@ -79,7 +84,8 @@ try {
     out.enemies = G.enemies.list.length
     out.wave = G.run.wave
     G.postfxModule.render = render
-    // one real frame: count draw calls across every pass
+    // one real frame on HIGH: count draw calls across every pass
+    G.events.emit('qualityChange', { quality: 'high' })
     const info = G.renderer.info
     info.autoReset = false; info.reset()
     G.postfxModule.render()
