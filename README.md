@@ -44,14 +44,14 @@ FPS loop with modern-military feel:
 
 ## Development
 
+Requires Node 20 or newer. Every pull request is built by GitHub Actions
+(`.github/workflows/ci.yml`).
+
 ```bash
 npm install
 npm run dev      # dev server on :5173
 npm run build    # static build to dist/
 ```
-
-Requires Node 20 or newer. Every pull request is built by GitHub Actions
-(`.github/workflows/ci.yml`).
 
 Optional Gemini briefings: set `GEMINI_API_KEY` (and optionally
 `GEMINI_MODEL`) in your Vercel project environment.
