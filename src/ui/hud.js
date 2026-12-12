@@ -60,6 +60,12 @@ export function initHud(G) {
       #regen.on { opacity: 0.9; animation: regenPulse 1.1s ease-in-out infinite; }
       @keyframes regenPulse { 50% { opacity: 0.35; } }
 
+      /* ---- radio subtitle (wave briefings) ---- */
+      #radio { position: absolute; left: 50%; bottom: 120px; transform: translateX(-50%); max-width: 640px;
+        text-align: center; font-size: 13px; letter-spacing: 0.08em; line-height: 1.5; color: #f1e6d2;
+        text-shadow: 0 1px 3px rgba(0,0,0,0.9); opacity: 0; transition: opacity 0.4s; }
+      #radio.show { opacity: 1; }
+      #radio .rtag { color: #e0a060; letter-spacing: 0.2em; font-size: 11px; }
       /* ---- ammo block ---- */
       #ammo { position: absolute; right: 32px; bottom: 32px; text-align: right; }
       #wname { font-size: 10px; letter-spacing: 3px; color: var(--dim); margin-bottom: 2px; text-transform: uppercase; }
@@ -205,6 +211,7 @@ export function initHud(G) {
     </div>
     <div id="popups"></div>
     <div id="streak"></div>
+    <div id="radio"><span class="rtag">OVERLORD //</span> <span id="radio-text"></span></div>
     <div id="wave">
       <div class="rule rl"></div><div class="rule rr"></div>
       <div id="wave-title"></div>
@@ -518,6 +525,16 @@ export function initHud(G) {
     }
     if (best) fireTimes.set(best, G.time)
   })
+
+  const radio = $('#radio'), radioText = $('#radio-text')
+  let radioTimer = 0
+  G.events.on('radio', ({ text }) => {
+    radioText.textContent = String(text).toUpperCase()
+    radio.classList.add('show')
+    clearTimeout(radioTimer)
+    radioTimer = setTimeout(() => radio.classList.remove('show'), 7000)
+  })
+  G.events.on('gameReset', () => { clearTimeout(radioTimer); radio.classList.remove('show') })
 
   G.events.on('scoreChange', ({ score }) => { scoreEl.textContent = score.toLocaleString('en-US') })
 

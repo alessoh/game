@@ -59,6 +59,7 @@ content to scenes in init. Wire cross-module reactions through events.
 | `adsChange` | `{frac}` | weapons |
 | `waveStart` / `waveClear` | `{n}` | game |
 | `scoreChange` | `{score}` | game |
+| `radio` | `{text}` | core/briefing (wave 2+ radio line; shown by HUD) |
 | `slide` | `{speed}` | controller (sprint-slide start) |
 | `shellEject` | `{pos, vel}` | weapons (world-space casing spawn) |
 | `uiClick` / `uiHover` | — | menus (for UI sounds) |
@@ -84,7 +85,8 @@ content to scenes in init. Wire cross-module reactions through events.
   geometry for static detail, pooled particles, max ~200 draw calls.
 - No external network assets, no downloads: all textures procedural
   (canvas/shader), all audio synthesized (WebAudio). `three` is the only
-  runtime dependency.
+  runtime dependency of the game bundle (`@anthropic-ai/sdk` is used only by the
+  serverless function in `api/`).
 - Everything must survive `vite build` (no top-level await, ESM only).
 - Respect `G.photoFrozen` (skip AI/motion updates when true).
 - Do not remove or rename exported `init*` functions.
