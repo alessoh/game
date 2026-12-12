@@ -60,6 +60,12 @@ export function initHud(G) {
       #regen.on { opacity: 0.9; animation: regenPulse 1.1s ease-in-out infinite; }
       @keyframes regenPulse { 50% { opacity: 0.35; } }
 
+      /* ---- radio subtitle (wave briefings) ---- */
+      #radio { position: absolute; left: 50%; bottom: 120px; transform: translateX(-50%); max-width: 640px;
+        text-align: center; font-size: 13px; letter-spacing: 0.08em; line-height: 1.5; color: #f1e6d2;
+        text-shadow: 0 1px 3px rgba(0,0,0,0.9); opacity: 0; transition: opacity 0.4s; }
+      #radio.show { opacity: 1; }
+      #radio .rtag { color: #e0a060; letter-spacing: 0.2em; font-size: 11px; }
       /* ---- ammo block ---- */
       #ammo { position: absolute; right: 32px; bottom: 32px; text-align: right; }
       #wname { font-size: 10px; letter-spacing: 3px; color: var(--dim); margin-bottom: 2px; text-transform: uppercase; }
@@ -71,11 +77,6 @@ export function initHud(G) {
       #rfill { height: 100%; width: 0%; background: var(--amber); }
       #ammo.rel #rbar { opacity: 1; }
       #ammo.low #mag { color: var(--amber); animation: lowPulse 0.7s step-end infinite; }
-      #radio { position: absolute; left: 50%; bottom: 120px; transform: translateX(-50%); max-width: 640px;
-        text-align: center; font-size: 13px; letter-spacing: 0.08em; line-height: 1.5; color: #f1e6d2;
-        text-shadow: 0 1px 3px rgba(0,0,0,0.9); opacity: 0; transition: opacity 0.4s; }
-      #radio.show { opacity: 1; }
-      #radio .rtag { color: #e0a060; letter-spacing: 0.2em; font-size: 11px; }
       #ammo.empty #mag { color: var(--red); animation: lowPulse 0.5s step-end infinite; }
       @keyframes lowPulse { 50% { opacity: 0.45; } }
 
@@ -210,13 +211,13 @@ export function initHud(G) {
     </div>
     <div id="popups"></div>
     <div id="streak"></div>
+    <div id="radio"><span class="rtag">OVERLORD //</span> <span id="radio-text"></span></div>
     <div id="wave">
       <div class="rule rl"></div><div class="rule rr"></div>
       <div id="wave-title"></div>
       <div id="wave-sub"></div>
     </div>
     <div id="regen">+</div>
-    <div id="radio"><span class="rtag">OVERLORD //</span> <span id="radio-text"></span></div>
     <div id="chips">
       <div class="chip" id="chip-sprint">SPRINT</div>
       <div class="chip" id="chip-crouch">CROUCH</div>

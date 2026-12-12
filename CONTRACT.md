@@ -59,10 +59,10 @@ content to scenes in init. Wire cross-module reactions through events.
 | `adsChange` | `{frac}` | weapons |
 | `waveStart` / `waveClear` | `{n}` | game |
 | `scoreChange` | `{score}` | game |
+| `radio` | `{text}` | core/briefing (wave 2+ radio line; shown by HUD) |
 | `slide` | `{speed}` | controller (sprint-slide start) |
 | `shellEject` | `{pos, vel}` | weapons (world-space casing spawn) |
 | `uiClick` / `uiHover` | — | menus (for UI sounds) |
-| `radio` | `{text}` | core/briefing (wave 2+ radio line; shown by HUD) |
 
 ## File ownership (builder agents: touch ONLY your files)
 
