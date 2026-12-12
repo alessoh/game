@@ -1,4 +1,4 @@
-// Mission briefing text: tries the Gemini-backed /api/briefing endpoint,
+// Mission briefing text: tries the Claude-backed /api/briefing endpoint,
 // falls back to canned lines offline / keyless. Consumed via
 // G.getBriefing(wave) -> Promise<string>.
 const CANNED = [
@@ -10,7 +10,13 @@ const CANNED = [
 ]
 
 export function initBriefing(G) {
-  G.getBriefing = async (wave = 1) => {
+  const cache = new Map() // wave -> Promise<string>, one request per wave per session
+  G.getBriefing = (wave = 1) => {
+    wave = Math.max(1, Math.min(50, wave | 0))
+    if (!cache.has(wave)) cache.set(wave, fetchBriefing(wave))
+    return cache.get(wave)
+  }
+  async function fetchBriefing(wave) {
     try {
       const ctl = new AbortController()
       const t = setTimeout(() => ctl.abort(), 2500)
@@ -23,5 +29,13 @@ export function initBriefing(G) {
     } catch { /* offline or keyless — fall through */ }
     return CANNED[(wave - 1) % CANNED.length]
   }
+  // waves 2+: a fresh radio line as each wave starts (wave 1 is read on the
+  // deploy screen by menus.js). HUD displays it via the 'radio' event.
+  G.events.on('waveStart', ({ n }) => {
+    if (n < 2) return
+    G.getBriefing(n).then((text) => {
+      if (G.state === 'playing' && G.run?.wave === n) G.events.emit('radio', { text })
+    })
+  })
   return { update() {} }
 }

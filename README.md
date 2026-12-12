@@ -25,9 +25,9 @@ FPS loop with modern-military feel:
   wave banners
 - Layered synthesized audio: gunshots with street-echo convolution, bullet
   whip-bys, positional enemy fire, ambient wind
-- **Gemini-powered mission briefings** (optional): a Vercel serverless function
-  asks Google Gemini for fresh radio chatter each wave; falls back to canned
-  lines offline
+- **Claude-powered radio briefings** (optional): a Vercel serverless function
+  asks Claude Haiku 5.5 for a fresh radio line at each wave; falls back to
+  canned lines offline or when no key is set
 
 ## Controls
 
@@ -53,8 +53,11 @@ npm run dev      # dev server on :5173
 npm run build    # static build to dist/
 ```
 
-Optional Gemini briefings: set `GEMINI_API_KEY` (and optionally
-`GEMINI_MODEL`) in your Vercel project environment.
+Optional Claude briefings: set `ANTHROPIC_API_KEY` in the Vercel project
+(Settings → Environment Variables, Production) and redeploy. The endpoint only
+accepts same-site requests for `?wave=1..50` and caches each wave's line at the
+edge for 5 minutes, so it calls the model at most ~50 times per 5 minutes.
+`BRIEFING_ALLOWED_ORIGINS` (comma-separated) admits extra origins if needed.
 
 `?photo=1` starts the game in photo mode and exposes `window.__photo`
 (camera placement, frozen enemy spawns, JPEG capture) — used for automated
